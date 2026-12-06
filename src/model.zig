@@ -17,6 +17,8 @@ pub const max_rows = kernels.MATVEC_MAX_ROWS;
 /// Tokens the chunk family's GatedDeltaNet recurrence takes at a time (kernels/gdn_scan.metal): where it can leave
 /// its state.
 pub const gdn_block = 64;
+/// Threads of a kernels/gdn_scan.metal threadgroup, a value head: 32 simdgroups, each with its tiles.
+const gdn_scan_threads = 1024;
 /// Most rows a chunk forward can take: kernels/model.h's MAX_ROWS, which sizes `Ctl`. A Mac with little memory runs
 /// shorter chunks (`Model.chunk_rows`).
 pub const max_chunk_rows = 8192;
@@ -667,9 +669,29 @@ pub const Model = struct {
         steps: std.ArrayList(Step) = .empty,
         /// "blk.<layer>." while a block is being built.
         prefix: []const u8 = "",
+        /// Kernels whose threadgroup is larger than this GPU runs them with (`finish` fails on any).
+        too_wide: std.ArrayList([]const u8) = .empty,
 
         fn add(b: *Builder, name: []const u8, launch: kernels.Launch, binds: []const Bind) !void {
+            // Metal drops a dispatch of more threads a threadgroup than the pipeline allows, with no error: what
+            // the kernel writes would stay as it was. The limit is the GPU's for this kernel (an M1 Max gives
+            // gdn_scan 384 where it asks for 1,024), so it is checked here, in every build mode.
+            const threads = launch.group[0] * launch.group[1] * launch.group[2];
+            if (threads > launch.pipeline.maxThreads()) {
+                for (b.too_wide.items) |seen| {
+                    if (std.mem.eql(u8, seen, name)) break;
+                } else {
+                    std.debug.print("kernel {s}: a threadgroup of {d} threads, and this GPU ({s}) runs it with at most {d}\n", .{ name, threads, b.md.dev.architecture(), launch.pipeline.maxThreads() });
+                    try b.too_wide.append(b.md.gpa, name);
+                }
+            }
             try b.steps.append(b.md.gpa, .{ .name = name, .launch = launch, .binds = try b.md.gpa.dupe(Bind, binds) });
+        }
+
+        /// The program built, unless a kernel of it cannot run on this GPU.
+        fn finish(b: *Builder) ![]const Step {
+            if (b.too_wide.items.len > 0) return error.ThreadgroupTooLarge;
+            return b.steps.toOwnedSlice(b.md.gpa);
         }
 
         /// The step just added.
@@ -681,7 +703,6 @@ pub const Model = struct {
         /// per row.
         fn kernel(b: *Builder, comptime file: []const u8, macros: []const Macro, groups: [3]usize, group: [3]usize, binds: []const Bind) !void {
             const p = try b.md.ker.get(file, macros);
-            std.debug.assert(group[0] * group[1] * group[2] <= p.maxThreads());
             const axis = std.mem.indexOfScalar(usize, &groups, 0);
             var g = groups;
             if (axis) |a| g[a] = b.m;
@@ -847,7 +868,15 @@ pub const Model = struct {
                     try b.param(5, "ssm_dt.bias"), fx(6, s.gin),                         fx(7, s.gb),             fx(8, b.ctl),
                 });
                 try b.kernel("gdn_keep", &macros, .{ (ch + 63) / 64, 1, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.qkvz), sl(1, .gdn, conv_state), fx(2, b.ctl), .{ .index = 3, .src = .{ .fixed = s.kept_gdn }, .off = conv_state } });
-                try b.kernel("gdn_scan", &(macros ++ .{md.ker.run()}), .{ 1, hp.nv, 1 }, .{ 1024, 1, 1 }, &.{ fx(0, s.gin), fx(1, s.gb), sl(2, .gdn, state), fx(3, s.gdn_out), fx(4, b.ctl), .{ .index = 5, .src = .{ .fixed = s.kept_gdn }, .off = state }, fx(6, s.gdn_work) });
+                // gdn_scan's threadgroup is 1,024 threads, and not every GPU runs that kernel with so many (an M1 Max:
+                // 384). gdn_walk is the same recurrence a token at a time, a simdgroup a threadgroup.
+                const scan = macros ++ .{md.ker.run()};
+                const mark: Bind = .{ .index = 5, .src = .{ .fixed = s.kept_gdn }, .off = state };
+                if ((try md.ker.get("gdn_scan", &scan)).maxThreads() >= gdn_scan_threads) {
+                    try b.kernel("gdn_scan", &scan, .{ 1, hp.nv, 1 }, .{ gdn_scan_threads, 1, 1 }, &.{ fx(0, s.gin), fx(1, s.gb), sl(2, .gdn, state), fx(3, s.gdn_out), fx(4, b.ctl), mark, fx(6, s.gdn_work) });
+                } else {
+                    try b.kernel("gdn_walk", &macros, .{ hp.dk, hp.nv, 1 }, .{ 32, 1, 1 }, &.{ fx(0, s.gin), fx(1, s.gb), sl(2, .gdn, state), fx(3, s.gdn_out), fx(4, b.ctl), mark });
+                }
                 try b.kernel("gdn_gate", &macros, .{ hp.nv, 0, 1 }, .{ hp.dk, 1, 1 }, &.{ fx(0, s.gdn_out), fx(1, s.qkvz), try b.param(2, "ssm_norm.weight"), fx(3, b.ctl), fx(4, s.ah) });
                 return b.linear(try b.w("ssm_out.weight"), s.ah, s.y, .{ .halfs = true });
             }
@@ -1112,7 +1141,7 @@ pub const Model = struct {
             b.ctl = md.head_ctl;
             b.prefix = try std.fmt.bufPrint(&prefix, "blk.{d}.", .{hp.layers});
             try b.head(true, if (which == .draft) sl(2, .hist, last) else fx(2, s.h));
-            md.programs[@intFromEnum(which)] = try b.steps.toOwnedSlice(md.gpa);
+            md.programs[@intFromEnum(which)] = try b.finish();
             return md.programs[@intFromEnum(which)].?;
         }
         const embd = try md.weight("token_embd.weight");
@@ -1142,7 +1171,7 @@ pub const Model = struct {
             b.prefix = try std.fmt.bufPrint(&prefix, "blk.{d}.", .{hp.layers});
             try b.head(false, sl(2, .hist, last));
         }
-        md.programs[@intFromEnum(which)] = try b.steps.toOwnedSlice(md.gpa);
+        md.programs[@intFromEnum(which)] = try b.finish();
         return md.programs[@intFromEnum(which)].?;
     }
 
