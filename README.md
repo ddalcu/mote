@@ -19,7 +19,7 @@ Overnight, experiment, not for production use. Use [MLX-Serve](https://mlxserve.
 - An Apple Silicon Mac on macOS 26 or later
 - [Zig](https://ziglang.org/download/) 0.17.0
 
-Developed on an M5 Ultra and checked on an M4 Max. M1 to M3 take the same code path as the M4 but have not been run end to end.
+Developed on an M5 Ultra and checked on an M4 Max and, for text through the API, on an M1 Max. A GPU that gives a kernel fewer threads a threadgroup than it needs gets a slower kernel in its place (an M1 Max: `gdn_walk` for `gdn_scan`), and Mote stops at load, naming the kernel, if there is none. M2 and M3 have not been run end to end.
 
 ## Models
 
@@ -98,7 +98,7 @@ UD-IQ2_XXS on an M4 Max decodes at 115 to 128 tok/s (92 without MTP) and prefill
 ## Tests
 
 ```sh
-./build.sh test                 # every quant type on the GPU against the CPU reference
+./build.sh test                 # every quant type, and the prompt path's gemm and recurrence, on the GPU against the CPU
 tests/api.sh <model.gguf>       # tokenizer, chat template, the API end to end, an agent task
 tests/model.sh <model.gguf>     # logits against mlx-serve on the same file; the vision tower against transformers
 tests/bench.sh <model.gguf>     # llmprobe's benchmark
