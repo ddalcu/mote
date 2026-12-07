@@ -25,6 +25,11 @@ const summarize =
     \\Summarize this conversation so that the work can go on from the summary alone: what the user asked for, what has been done (files read, changed or created, commands run and what came of them), decisions and findings, where things stand, and what is left to do. Keep exact file paths, names and anything else needed to continue. Write only the summary.
 ;
 const summarized = "The conversation so far, summarized (earlier messages were dropped to make room):\n\n";
+const summarized_more = "\n\n{s} holds the conversation this summarizes, in full: read it if a detail the summary left out matters.";
+
+/// Where a compaction's handoff goes, under Mote's own place in the home directory: the whole of the conversation
+/// as it was, for the messages a summary dropped.
+const handoffs = ".mote/handoffs";
 
 const system =
     \\You are a coding assistant running inside Mote, a coding agent harness. Help users inspect files, run commands, and modify code.
@@ -245,15 +250,48 @@ const Agent = struct {
         const parser = try self.generate(a, ids);
         const summary = std.mem.trim(u8, parser.content.items, " \n");
         if (interrupted.load(.monotonic) or summary.len == 0) return say(&.{ self.dim, "not compacted: the conversation is as it was\n", self.plain });
+        // What a compaction drops is not lost: the conversation as it was goes to a file first, and the summary
+        // below names it, so a detail it left out is still there to be read.
+        const saved = try self.saveHandoff(a, summary, before);
+        const kept = if (saved) |p|
+            try std.fmt.allocPrint(a, summarized_more, .{p})
+        else
+            try std.mem.concat(a, u8, &.{ summarized, summary });
         self.messages.shrinkRetainingCapacity(self.head);
         try self.messages.appendSlice(self.gpa, ",{\"role\":\"user\",\"content\":");
-        try http.jsonString(self.gpa, &self.messages, try std.mem.concat(a, u8, &.{ summarized, summary }));
+        try http.jsonString(self.gpa, &self.messages, kept);
         try self.messages.append(self.gpa, '}');
         self.turns = 1;
         self.tokens = (try self.render(a, "", 0)).len;
         self.floor = self.tokens;
         tui.status(self.label());
-        os.out("{s}compacted: {d:.1}k tokens to {d:.1}k{s}\n", .{ self.dim, @as(f64, @floatFromInt(before)) / 1000, @as(f64, @floatFromInt(self.tokens)) / 1000, self.plain });
+        if (saved) |p| os.out("{s}compacted: {d:.1}k tokens to {d:.1}k tokens{s} · handoff in {s}\n", .{ self.dim, @as(f64, @floatFromInt(before)) / 1000, @as(f64, @floatFromInt(self.tokens)) / 1000, self.plain, p }) else os.out("{s}compacted: {d:.1}k tokens to {d:.1}k tokens{s}\n", .{ self.dim, @as(f64, @floatFromInt(before)) / 1000, @as(f64, @floatFromInt(self.tokens)) / 1000, self.plain });
+    }
+
+    /// The conversation as it was, in a file the summary names: the summary, then all of the messages it replaced.
+    /// A compaction drops those messages from the prompt; this keeps them, and `self.messages` is untouched until
+    /// the caller has written the summary's pointer to them. Null when the file could not be written, which is not
+    /// enough to make compaction fail: the summary alone is what the next reply goes on from.
+    fn saveHandoff(self: *Agent, a: std.mem.Allocator, summary: []const u8, before: usize) !?[]const u8 {
+        const home = std.c.getenv("HOME") orelse return null;
+        var name: [16]u8 = undefined;
+        const time = stamp(&name, os.unixTime());
+        const path = try std.fmt.allocPrint(a, "{s}/{s}/handoff-{s}.md", .{ std.mem.span(home), handoffs, time });
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd = if (c.getcwd(&cwd_buf, cwd_buf.len) != null) std.mem.sliceTo(&cwd_buf, 0) else ".";
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(a, try std.fmt.allocPrint(a,
+            "# Mote handoff — {s} (UTC)\nWritten before a compaction replaced this conversation with its summary.\nWhat the summary left out of what is below is still here.\n\n",
+            .{ time }));
+        try text.appendSlice(a, try std.fmt.allocPrint(a,
+            "- Working directory: {s}\n- Model: {s}\n- Context: {d} tokens\n- Conversation before the compaction: {d} tokens\n- Tokens at the start of compaction: {d}\n\n## Summary of the conversation\n\n",
+            .{ cwd, self.pack, self.server.md.ctx, before, self.tokens }));
+        try text.appendSlice(a, summary);
+        try text.appendSlice(a, "\n\n## The conversation, as it was\n\n```json\n");
+        try text.appendSlice(a, try std.mem.concat(a, u8, &.{ self.messages.items, "]" }));
+        try text.appendSlice(a, "\n```\n");
+        if (!try save(a, path, text.items)) return null;
+        return path;
     }
 
     /// One reply of the model, printed as it comes, and its tool calls run: true when it made some, their results
@@ -372,6 +410,33 @@ fn write(a: std.mem.Allocator, args: Value) ![]const u8 {
     const content = string(field(args, "content")) orelse return "write needs content";
     if (!try save(a, path, content)) return std.fmt.allocPrint(a, "Could not write {s}", .{path});
     return std.fmt.allocPrint(a, "Successfully wrote {d} bytes to {s}", .{ content.len, path });
+}
+
+/// `YYYYMMDD-HHMMSS`, the stamp of a handoff file: unix seconds in UTC, split apart by hand
+/// (civil_from_days, Hinnant's algorithm), since this file has no date library of its own.
+fn stamp(buf: *[16]u8, now: i64) []const u8 {
+    const day = @divTrunc(now, 86_400);
+    const sec_of_day = now - day * 86_400;
+    const z: i64 = day + 719_468; // days since 0000-03-01
+    const era = @divTrunc(z, 146_097);
+    const doe = z - era * 146_097;
+    const yoe = @divTrunc(doe - @divTrunc(doe, 1460) + @divTrunc(doe, 36524) - @divTrunc(doe, 146096), 365);
+    const y = yoe + era * 400;
+    const doy = doe - (365 * yoe + @divTrunc(yoe, 4) - @divTrunc(yoe, 100));
+    const mp = @divTrunc(5 * doy + 2, 153);
+    const d = doy - @divTrunc(153 * mp + 2, 5) + 1;
+    const m = if (mp < 10) mp + 1 else mp - 3;
+    const hh = @divTrunc(sec_of_day, 3600);
+    const mi = @divTrunc(sec_of_day - hh * 3600, 60);
+    const ss = sec_of_day - hh * 3600 - mi * 60;
+    // unsigned: this toolchain's printIntAny prefixes a '+' to positive signed values with width
+    const uy = @as(u32, @intCast(y));
+    const um = @as(u32, @intCast(m));
+    const ud = @as(u32, @intCast(d));
+    const uh = @as(u32, @intCast(hh));
+    const umi = @as(u32, @intCast(mi));
+    const uss = @as(u32, @intCast(ss));
+    return std.fmt.bufPrint(buf, "{d:0>4}{d:0>2}{d:0>2}-{d:0>2}{d:0>2}{d:0>2}", .{ uy, um, ud, uh, umi, uss }) catch unreachable;
 }
 
 fn save(a: std.mem.Allocator, path: []const u8, bytes: []const u8) !bool {
