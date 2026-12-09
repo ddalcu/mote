@@ -393,7 +393,7 @@ fn markWaits(steps: []Step) void {
 }
 
 /// Bytes [start, end) of a shard, and where they are held.
-const Window = struct { shard: u32, start: usize, end: usize, buf: Buf };
+const Window = struct { shard: u32, start: u64, end: u64, buf: Buf };
 const Span = struct {
     start: usize,
     end: usize,
@@ -415,6 +415,9 @@ const Weight = struct {
 };
 
 pub const Cand = struct { id: u32, logit: f32 };
+
+/// A parameter tensor's place: its buffer and the byte offset of its floats there.
+const Param = struct { buf: Buf, off: usize };
 
 const Timing = struct { seconds: f64 = 0, calls: usize = 0 };
 
@@ -536,7 +539,8 @@ pub const Model = struct {
     windows: []Window,
     /// Every 1-D tensor and conv kernel as f32, and where each starts.
     params: Buf,
-    param_at: std.StringHashMapUnmanaged(usize) = .empty,
+    /// Where each parameter is: its buffer and its byte offset in it.
+    param_at: std.StringHashMapUnmanaged(Param) = .empty,
     /// The n-gram table and the token embedding, read a row at a time.
     table: gguf.Tensor,
     embd: gguf.Tensor,
@@ -567,12 +571,18 @@ pub const Model = struct {
     /// `ple`: optional n-gram table GGUF overriding shard 2 (otherwise auto-resolved).
     /// `ctx`: tokens a conversation may hold, null for as many as `fit` leaves room for (`default_ctx` at most).
     pub fn load(gpa: std.mem.Allocator, path: []const u8, ctx: ?usize, mtp: bool, ple: ?[]const u8, fit: Fit) !*Model {
+        const file = try gguf.File.openWithPle(gpa, path, ple);
+        return loadFile(gpa, file, ctx, mtp, fit);
+    }
+
+    /// `load` of a file already open (the browser's, which reads its tensors from the page's files).
+    pub fn loadFile(gpa: std.mem.Allocator, file_: gguf.File, ctx: ?usize, mtp: bool, fit: Fit) !*Model {
         const md = try gpa.create(Model);
-        var file = try gguf.File.openWithPle(gpa, path, ple);
+        var file = file_;
         const arch = file.getString("general.architecture") orelse "";
         if (!std.mem.eql(u8, arch, "qwen4exp")) return error.UnsupportedModel;
         if (file.firstUnsupportedTensor()) |name| {
-            std.debug.print("unsupported tensor type: {s}\n", .{name});
+            os.print("unsupported tensor type: {s}\n", .{name});
             return error.UnsupportedModel;
         }
         var hp = try Hparams.read(&file);
@@ -601,7 +611,7 @@ pub const Model = struct {
             .cores = dev.cores(),
             .slots = if (dev.recommendedMaxWorkingSetSize() >= slots_memory) slots else few_slots,
             .ngram_rows = try gpa.alloc(u64, max_chunk_rows * hp.ple_heads),
-            .profile = if (std.c.getenv("MOTE_PROFILE") != null) @splat(.empty) else null,
+            .profile = if (!metal.is_web and std.c.getenv("MOTE_PROFILE") != null) @splat(.empty) else null,
         };
         for (&md.inv_freq, 0..) |*f, i| {
             f.* = 1.0 / std.math.pow(f32, @floatCast(hp.theta), @as(f32, @floatFromInt(2 * i)) / @as(f32, @floatFromInt(hp.rope)));
@@ -609,9 +619,10 @@ pub const Model = struct {
         try md.wrapShards();
         try md.loadParams();
         if (ctx == null) md.fitCtx(fit);
-        md.fitChunkRows(fit);
+        // The browser runs the row family only (kernels/webgpu has no chunk kernels): a forward is at most `max_rows`.
+        if (metal.is_web) md.chunk_rows = max_rows else md.fitChunkRows(fit);
         try md.allocScratch();
-        (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
+        if (!metal.is_web) (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
         return md;
     }
 
@@ -623,6 +634,17 @@ pub const Model = struct {
         var head: [16]u8 = undefined;
         const mtp = try std.fmt.bufPrint(&head, "blk.{d}.", .{md.hp.layers});
         const tied = !md.file.tensors.contains("output.weight");
+        if (metal.is_web) {
+            // The browser: a tensor is a buffer of its own, read from its shard's file (the page holds the files).
+            var windows: std.ArrayList(Window) = .empty;
+            for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+                if (t.size == 0 or !md.onGpu(name, tied, mtp)) continue;
+                const buf = try md.dev.bufferFromFile(md.file.paths[t.shard], t.offset, @intCast(t.size));
+                try windows.append(md.gpa, .{ .shard = t.shard, .start = t.offset, .end = t.offset + t.size, .buf = buf });
+            }
+            md.windows = try windows.toOwnedSlice(md.gpa);
+            return;
+        }
         const page = std.heap.pageSize();
         const cap = md.dev.maxBufferLength() / page * page;
         var spans: std.ArrayList(Span) = .empty;
@@ -632,9 +654,8 @@ pub const Model = struct {
         for (md.file.maps, 0..) |map, shard| {
             spans.clearRetainingCapacity();
             for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
-                if (t.shard != shard or std.mem.eql(u8, name, "per_layer_token_embd.weight")) continue;
-                if ((!tied and std.mem.eql(u8, name, "token_embd.weight")) or (!md.hp.mtp and std.mem.startsWith(u8, name, mtp))) continue;
-                try spans.append(md.gpa, .{ .start = @intCast(t.offset), .end = @intCast(t.offset + t.data.len) });
+                if (t.shard != shard or !md.onGpu(name, tied, mtp)) continue;
+                try spans.append(md.gpa, .{ .start = @intCast(t.offset), .end = @intCast(t.offset + t.size) });
             }
             std.mem.sort(Span, spans.items, {}, Span.before);
             var i: usize = 0;
@@ -653,22 +674,36 @@ pub const Model = struct {
         std.mem.doNotOptimizeAway(touched);
     }
 
+    /// Whether tensor `name` is one the GPU reads: not the n-gram table (its rows are copied per token), nor the token
+    /// embedding when the output head is its own, nor an MTP head left off.
+    fn onGpu(md: *const Model, name: []const u8, tied: bool, mtp: []const u8) bool {
+        if (std.mem.eql(u8, name, "per_layer_token_embd.weight")) return false;
+        if (!tied and std.mem.eql(u8, name, "token_embd.weight")) return false;
+        return md.hp.mtp or !std.mem.startsWith(u8, name, mtp);
+    }
+
+    /// Dequantizes the parameters into floats on the GPU's side. Native: one buffer for all of them. The browser: a
+    /// buffer each, since WebGPU wants a binding's offset aligned and a writable binding clear of every other.
     fn loadParams(md: *Model) !void {
         var total: usize = 0;
         for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
             if (isParam(name, t)) total += @intCast(t.elems());
         }
-        md.params = try md.dev.hostBuffer(total * 4);
-        const dst = md.params.as(f32);
+        if (!metal.is_web) md.params = try md.dev.hostBuffer(total * 4);
         var at: usize = 0;
         for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
             if (!isParam(name, t)) continue;
             const n: usize = @intCast(t.elems());
-            try quants.dequantize(t.ty, t.data, dst[at..][0..n]);
-            try md.param_at.put(md.gpa, name, at * 4);
+            const scratch = try md.gpa.alloc(u8, @intCast(t.size));
+            defer md.gpa.free(scratch);
+            const buf = if (metal.is_web) try md.dev.hostBuffer(n * 4) else md.params;
+            const off = if (metal.is_web) 0 else at * 4;
+            try quants.dequantize(t.ty, md.file.bytesAt(t, 0, scratch), buf.as(f32)[off / 4 ..][0..n]);
+            try md.param_at.put(md.gpa, name, .{ .buf = buf, .off = off });
+            if (metal.is_web) md.dev.publish(buf, 0, n * 4);
             at += n;
         }
-        md.dev.publish(md.params, 0, total * 4);
+        if (!metal.is_web) md.dev.publish(md.params, 0, total * 4);
     }
 
     /// The tensors kernels read as plain floats: norms, biases, per-head vectors and the conv kernels.
@@ -777,15 +812,18 @@ pub const Model = struct {
 
     fn weight(md: *const Model, name: []const u8) !Weight {
         const e = md.file.tensors.getEntry(name) orelse {
-            std.debug.print("missing tensor {s}\n", .{name});
+            os.print("missing tensor {s}\n", .{name});
             return error.MissingTensor;
         };
         const t = e.value_ptr.*;
         const key = e.key_ptr.*;
         const leaf = if (std.mem.startsWith(u8, key, "blk.")) key[std.mem.indexOfScalarPos(u8, key, 4, '.').? + 1 ..] else key;
         const win = for (md.windows) |w| {
-            if (w.shard == t.shard and t.offset >= w.start and t.offset + t.data.len <= w.end) break w;
-        } else return error.MissingTensor;
+            if (w.shard == t.shard and t.offset >= w.start and t.offset + t.size <= w.end) break w;
+        } else {
+            os.print("no GPU window for tensor {s} (shard {d} at {d} size {d}, {d} windows)\n", .{ key, t.shard, t.offset, t.size, md.windows.len });
+            return error.MissingTensor;
+        };
         return .{ .leaf = leaf, .buf = win.buf, .off = @intCast(t.offset - win.start), .ty = t.ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]) };
     }
 
@@ -857,11 +895,11 @@ pub const Model = struct {
         fn param(b: *Builder, index: u8, leaf: []const u8) !Bind {
             var buf: [96]u8 = undefined;
             const name = try std.fmt.bufPrint(&buf, "{s}{s}", .{ b.prefix, leaf });
-            const at = b.md.param_at.get(name) orelse {
-                std.debug.print("missing tensor {s}\n", .{name});
+            const p = b.md.param_at.get(name) orelse {
+                os.print("missing tensor {s}\n", .{name});
                 return error.MissingTensor;
             };
-            return .{ .index = index, .src = .{ .fixed = b.md.params }, .off = at };
+            return .{ .index = index, .src = .{ .fixed = p.buf }, .off = p.off };
         }
 
         /// out = act(x wt^T): `o` carries what the kernel needs beyond the weight's own shape. `per`: rows a token,
@@ -1345,9 +1383,9 @@ pub const Model = struct {
             var total: f64 = 0;
             for (table.values()) |t| total += t.seconds;
             const p: Program = @enumFromInt(i);
-            std.debug.print("forwards ({s} {d}): {d:.0}, {d:.3} ms of GPU each\n", .{ std.enums.tagName(Program, p) orelse "rows", p.rows(md.chunk_rows), forwards, total * 1000 / forwards });
+            os.print("forwards ({s} {d}): {d:.0}, {d:.3} ms of GPU each\n", .{ std.enums.tagName(Program, p) orelse "rows", p.rows(md.chunk_rows), forwards, total * 1000 / forwards });
             for (table.keys(), table.values()) |name, t| {
-                std.debug.print("  {s:<28} {d:>5.1} calls {d:>7.3} ms {d:>5.1}%\n", .{ name, @as(f64, @floatFromInt(t.calls)) / forwards, t.seconds * 1000 / forwards, t.seconds * 100 / total });
+                os.print("  {s:<28} {d:>5.1} calls {d:>7.3} ms {d:>5.1}%\n", .{ name, @as(f64, @floatFromInt(t.calls)) / forwards, t.seconds * 1000 / forwards, t.seconds * 100 / total });
             }
             table.clearRetainingCapacity();
         }
@@ -1643,14 +1681,16 @@ pub const Model = struct {
         }
         const Ctx = struct {
             dst: [*]u8,
-            src: [*]const u8,
+            file: *const gguf.File,
+            table: gguf.Tensor,
             rows: []const u64,
             row: usize,
             heads: usize,
         };
         var ctx = Ctx{
             .dst = md.scratch.ngrams.bytes().ptr,
-            .src = md.table.data.ptr,
+            .file = &md.file,
+            .table = md.table,
             .rows = md.ngram_rows,
             .row = kernels.rowBytes(md.table.ty, hp.ple_row),
             .heads = hp.ple_heads,
@@ -1659,7 +1699,7 @@ pub const Model = struct {
             const row = struct {
                 fn work(p: ?*anyopaque, i: usize) callconv(.c) void {
                     const c: *const Ctx = @ptrCast(@alignCast(p));
-                    @memcpy(c.dst[i * c.row ..][0..c.row], c.src[c.rows[i] * c.row ..][0..c.row]);
+                    copyRow(c.file, c.table, c.rows[i] * c.row, c.dst[i * c.row ..][0..c.row]);
                 }
             }.work;
             // A decode step's few rows are copied sooner than a queue's workers wake.
@@ -1674,7 +1714,7 @@ pub const Model = struct {
                     const base = m * c.heads;
                     for (0..c.heads) |h| {
                         const i = base + h;
-                        @memcpy(c.dst[i * c.row ..][0..c.row], c.src[c.rows[i] * c.row ..][0..c.row]);
+                        copyRow(c.file, c.table, c.rows[i] * c.row, c.dst[i * c.row ..][0..c.row]);
                     }
                 }
             }.work);
@@ -1693,7 +1733,7 @@ pub const Model = struct {
                 const j: *const @This() = @ptrCast(@alignCast(ctx));
                 const row = kernels.rowBytes(j.md.embd.ty, j.md.hp.dim);
                 if (j.ids[i] >> 31 != 0) return;
-                @memcpy(j.to[i * row ..][0..row], j.md.embd.data[j.ids[i] * row ..][0..row]);
+                copyRow(&j.md.file, j.md.embd, j.ids[i] * row, j.to[i * row ..][0..row]);
             }
         };
         const row = kernels.rowBytes(md.embd.ty, md.hp.dim);
@@ -1702,6 +1742,12 @@ pub const Model = struct {
             for (0..ids.len) |i| Job.copy(&job, i);
         } else os.parallelFor(ids.len, &job, Job.copy);
         md.dev.publish(md.scratch.embd_rows, @intFromBool(head) * md.chunk_rows * row, ids.len * row);
+    }
+
+    /// `dst` from byte `at` of tensor `t`: a copy from its mapping, or on the browser a read from its file.
+    fn copyRow(f: *const gguf.File, t: gguf.Tensor, at: u64, dst: []u8) void {
+        const src = f.bytesAt(t, at, dst);
+        if (src.ptr != dst.ptr) @memcpy(dst, src);
     }
 
     /// Touches every page of the n-gram table and the token embedding, so that a row is a copy from memory: on its

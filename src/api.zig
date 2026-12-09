@@ -42,6 +42,7 @@ pub const Server = struct {
             error.BodyTooLarge => fail(conn, a, 413, null, "request body too large"),
             else => fail(conn, a, 400, null, "malformed request"),
         };
+        if (std.mem.eql(u8, req.method, "OPTIONS")) return conn.respond(204, "text/plain", "");
         const get = std.mem.eql(u8, req.method, "GET");
         if (get and std.mem.eql(u8, req.path, "/health")) return conn.respond(200, "application/json", "{\"status\":\"ok\"}");
         if (get and std.mem.eql(u8, req.path, "/v1/models")) {

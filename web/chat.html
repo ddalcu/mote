@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mote · Chat</title>
+<style>
+  :root { --bg: #fff; --fg: #1c1c1c; --muted: #7a7a7a; --line: #e5e5e5; --user: #f1f1f1; --accent: #10a37f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #212121; --fg: #ececec; --muted: #9a9a9a; --line: #3a3a3a; --user: #2f2f2f; --accent: #19c37d; }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; background: var(--bg); color: var(--fg); font: 16px/1.55 system-ui, -apple-system, sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0 auto 0 0; }
+  header input[type=file] { font-size: 13px; max-width: 280px; }
+  #status { font-size: 13px; color: var(--muted); }
+  #status::before { content: "● "; }
+  #status.ok::before { color: var(--accent); }
+  #status.off::before { color: #d33; }
+  button { font: inherit; font-size: 14px; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: inherit; cursor: pointer; }
+  button:disabled { opacity: 0.4; cursor: default; }
+  #log { flex: 1; overflow-y: auto; }
+  #log-inner { max-width: 760px; margin: 0 auto; padding: 24px 16px; display: flex; flex-direction: column; gap: 20px; }
+  .msg.user { align-self: flex-end; background: var(--user); padding: 10px 14px; border-radius: 18px; max-width: 85%; white-space: pre-wrap; }
+  .msg.assistant { white-space: pre-wrap; word-wrap: break-word; }
+  .think { color: var(--muted); font-size: 14px; margin-bottom: 8px; }
+  .think summary { cursor: pointer; }
+  .think div { white-space: pre-wrap; margin-top: 6px; border-left: 2px solid var(--line); padding-left: 10px; }
+  form { border-top: 1px solid var(--line); padding: 12px 16px; }
+  #form-inner { max-width: 760px; margin: 0 auto; display: flex; gap: 8px; align-items: flex-end; }
+  textarea { flex: 1; resize: none; min-height: 44px; max-height: 200px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: transparent; color: inherit; font: inherit; }
+  #send { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .stats { color: var(--muted); font-size: 13px; }
+  .error { color: #d33; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Mote</h1>
+  <span id="status">loading the model…</span>
+  <button id="new" type="button">New chat</button>
+</header>
+<main id="log"><div id="log-inner"></div></main>
+<form id="form">
+  <div id="form-inner">
+    <textarea id="input" rows="1" placeholder="Message Mote" aria-label="Message" disabled></textarea>
+    <button id="send" type="submit" disabled>Send</button>
+  </div>
+</form>
+<script type="module">
+import * as engine from './engine.js';
+
+const $ = (id) => document.getElementById(id);
+const log = $('log'), inner = $('log-inner'), input = $('input'), send = $('send'), status = $('status');
+const MAX_REPLY = 1024; // tokens per reply
+let history = []; // {role, content}: the conversation, which each reply is generated from
+let busy = false;
+
+// Qwen's chat template: each turn between its role's control tokens, and the reply's header last.
+const render = (messages) =>
+  messages.map((m) => `<|im_start|>${m.role}\n${m.content}<|im_end|>\n`).join('') + '<|im_start|>assistant\n';
+
+// The bubbles of one exchange: a user message is plain text; a reply has its reasoning (`<think>`) above its text.
+function bubble(role) {
+  const wrap = document.createElement('div');
+  wrap.className = 'msg ' + role;
+  const think = document.createElement('details');
+  think.className = 'think';
+  think.hidden = true;
+  think.innerHTML = '<summary>Thinking</summary>';
+  const thought = document.createElement('div');
+  think.append(thought);
+  const text = document.createElement('div');
+  const stats = document.createElement('div');
+  stats.className = 'stats';
+  wrap.append(think, text, stats);
+  inner.append(wrap);
+  return { think, thought, text, stats };
+}
+
+// Shows a reply so far: the reasoning between <think> and </think> above the rest.
+function show(view, answer) {
+  const open = answer.indexOf('<think>');
+  const close = answer.indexOf('</think>');
+  let thought = '', rest = answer;
+  if (open >= 0) {
+    thought = answer.slice(open + 7, close >= 0 ? close : answer.length);
+    rest = close >= 0 ? answer.slice(close + 8) : '';
+  }
+  view.think.hidden = open < 0;
+  view.thought.textContent = thought.trim();
+  view.text.textContent = rest.trimStart();
+  log.scrollTop = log.scrollHeight;
+}
+
+async function ask() {
+  const text = input.value.trim();
+  if (!text || busy) return;
+  busy = true;
+  input.value = '';
+  send.disabled = true;
+  history.push({ role: 'user', content: text });
+  bubble('user').text.textContent = text;
+  const view = bubble('assistant');
+  let answer = '';
+  try {
+    const { tokens, seconds } = await engine.generate(render(history), MAX_REPLY, (piece) => {
+      answer += piece;
+      show(view, answer);
+    });
+    view.stats.textContent = `${tokens} tokens · ${(tokens / seconds).toFixed(2)} tok/s · ${seconds.toFixed(1)} s`;
+    history.push({ role: 'assistant', content: answer });
+  } catch (e) {
+    view.text.className = 'error';
+    view.text.textContent = 'Error: ' + (e && e.message ? e.message : e);
+    history.pop(); // the unanswered message is not part of the conversation
+  } finally {
+    busy = false;
+    send.disabled = false;
+    input.focus();
+  }
+}
+
+// The model's shards, served under /models/ (see ~/claude-tmp/serve.py), loaded on startup.
+const SHARDS = ['Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf', 'Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf'];
+try {
+  const t0 = performance.now();
+  await engine.load(await Promise.all(SHARDS.map((name) => engine.httpEntry(name, '/models/' + name))), (s) => console.log(s));
+  status.className = 'ok';
+  status.textContent = `ready · loaded in ${((performance.now() - t0) / 1000).toFixed(0)} s`;
+  input.disabled = false;
+  send.disabled = false;
+  input.focus();
+} catch (err) {
+  status.className = 'off';
+  status.textContent = 'failed: ' + (err && err.message ? err.message : err);
+}
+
+$('form').addEventListener('submit', (e) => { e.preventDefault(); ask(); });
+input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(); }
+});
+$('new').addEventListener('click', () => {
+  if (busy) return;
+  history = [];
+  inner.replaceChildren();
+  input.focus();
+});
+</script>
+</body>
+</html>

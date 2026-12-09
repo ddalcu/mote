@@ -76,15 +76,15 @@ pub const Conn = struct {
 
     /// A complete response.
     pub fn respond(self: *Conn, status: u16, content_type: []const u8, body: []const u8) void {
-        var head: [256]u8 = undefined;
-        self.send(std.fmt.bufPrint(&head, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, reason(status), content_type, body.len }) catch unreachable);
+        var head: [512]u8 = undefined;
+        self.send(std.fmt.bufPrint(&head, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n" ++ cors ++ "Connection: close\r\n\r\n", .{ status, reason(status), content_type, body.len }) catch unreachable);
         self.send(body);
     }
 
     /// Opens an event stream; follow with `event` calls. The stream ends when the connection closes.
     pub fn sseStart(self: *Conn) void {
         self.streaming = true;
-        self.send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+        self.send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n" ++ cors ++ "Connection: close\r\n\r\n");
     }
 
     pub fn event(self: *Conn, data: []const u8) void {
@@ -104,9 +104,13 @@ pub const Conn = struct {
     }
 };
 
+/// Lets a page on another origin (the chat in web/) call the API: every response, and the preflight of a POST.
+const cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n";
+
 fn reason(status: u16) []const u8 {
     return switch (status) {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",

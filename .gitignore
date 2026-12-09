@@ -2,3 +2,4 @@
 # The pinned Zig, downloaded by build.sh
 /.zig-toolchain
 .DS_Store
+/web/mote.wasm

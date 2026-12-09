@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>mote · WebGPU kernel checks</title>
+<pre id="out">starting…</pre>
+<script type="module">
+import { startGpu } from './runtime.js';
+
+const out = document.getElementById('out');
+let text = '';
+const log = (s) => {
+  text += s + '\n';
+  out.textContent = text;
+  console.log(s);
+};
+
+// Every GGUF type the Qwen4 IQ1 pack uses, by its ggml id, each checked at two shapes.
+const TYPES = [
+  ['f32', 0], ['f16', 1], ['bf16', 30], ['q8_0', 8], ['q4_k', 12], ['q5_k', 13],
+  ['iq2_xxs', 16], ['iq2_xs', 17], ['iq1_s', 19], ['iq4_nl', 20], ['iq1_m', 29],
+];
+const SHAPES = [[1, 256, 64], [3, 512, 300], [8, 2048, 64], [8, 2048, 12288]];
+
+try {
+  const gpu = await startGpu(log, { kernelsUrl: '../kernels/webgpu/' });
+  const { instance } = await WebAssembly.instantiate(await (await fetch('mote.wasm')).arrayBuffer(), gpu.imports);
+  gpu.setMemory(instance.exports.memory);
+  if (!instance.exports.initGpu()) throw new Error('initGpu failed');
+  // The check suspends while the GPU works (JSPI), so it is called through `promising`.
+  const check = WebAssembly.promising(instance.exports.checkMatvecGpu);
+
+  const results = {};
+  let worst = 0;
+  for (const [name, ty] of TYPES) {
+    for (const [m, k, n] of SHAPES) {
+      const err = await check(ty, m, k, n);
+      results[`${name} m=${m} k=${k} n=${n}`] = err;
+      worst = Math.max(worst, Number.isNaN(err) ? Infinity : err);
+      log(`${name.padEnd(8)} m=${m} k=${k} n=${n}  rel err ${err.toExponential(2)}  ${err < 1e-4 ? 'PASS' : 'FAIL'}`);
+    }
+  }
+  log(worst < 1e-4 ? 'ALL PASS' : `FAIL (worst ${worst})`);
+  window.result = { ok: worst < 1e-4, worst, results, text };
+} catch (e) {
+  log('error: ' + (e && e.stack ? e.stack : e));
+  window.result = { ok: false, error: String(e), text };
+}
+</script>

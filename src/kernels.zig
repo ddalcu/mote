@@ -111,6 +111,8 @@ pub const Kernels = struct {
     lock: os.Mutex = .{},
 
     pub fn init(gpa: std.mem.Allocator, dev: metal.Device) !Kernels {
+        // The browser fetches its kernels by name (web/runtime.js), so there is no directory to name.
+        if (metal.is_web) return .{ .gpa = gpa, .dev = dev, .dir = "" };
         // MOTE_KERNELS overrides the directory beside the executable (the test binary lives in zig's cache).
         if (std.c.getenv("MOTE_KERNELS")) |d| return .{ .gpa = gpa, .dev = dev, .dir = std.mem.span(d) };
         var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -134,7 +136,7 @@ pub const Kernels = struct {
         if ((try seen.getOrPut(self.gpa, file)).found_existing) return;
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
         const raw = os.readFile(self.gpa, try std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ self.dir, file })) catch |e| {
-            std.debug.print("kernel source {s}/{s}: {s}\n", .{ self.dir, file, @errorName(e) });
+            os.print("kernel source {s}/{s}: {s}\n", .{ self.dir, file, @errorName(e) });
             return e;
         };
         // `raw` stays allocated: `seen` keys and nested include names point into it.
@@ -155,6 +157,7 @@ pub const Kernels = struct {
     /// 3 the gate rows (`.swiglu`) or the other weight (`pair`), 4 the picks.
     pub fn matvec(self: *Kernels, o: Mat) !Launch {
         std.debug.assert(o.m >= 1 and (o.picks > 0 or o.m <= MATVEC_MAX_ROWS) and o.k % unitElems(o.ty) == 0);
+        if (metal.is_web) return self.matvecWeb(o);
         if (metal.is_cuda) return self.matvecCuda(o);
         // M1/M2 (no Dynamic Caching) thrash L1 on stride-256B x reads and spill on multi-row plain matvecs: use
         // coalesced 16-lanes/block K-quant matvec (kernels/matvec_k.h) and split M across grid.z for wide batches.
@@ -213,6 +216,27 @@ pub const Kernels = struct {
         const p = try self.get("matvec", macros.items);
         const gy: usize = if (ksg > 1) n else (n + rpt * sgs - 1) / (rpt * sgs);
         return .{ .pipeline = p, .groups = .{ 1, gy, if (o.picks > 0) o.m * o.picks else if (split_m) o.m else 1 }, .group = .{ SIMD_WIDTH, sgs, 1 } };
+    }
+
+    /// `matvec` on the web (kernels/webgpu/matvec.wgsl): a thread an output row, 64 a workgroup; a bank's instances are
+    /// its tokens' picks, the rest one instance taking every activation row.
+    fn matvecWeb(self: *Kernels, o: Mat) !Launch {
+        const rows: usize = if (o.picks > 0) 1 else o.m;
+        const instances: usize = if (o.picks > 0) o.m * o.picks else 1;
+        const conv = o.conv orelse Conv{ .ch = 0, .taps = 0, .slots = 0, .slot = 0 };
+        const macros = [_]Macro{
+            .{ .name = "TY", .value = @backingInt(o.ty) },   .{ .name = "K", .value = @intCast(o.k) },
+            .{ .name = "N", .value = @intCast(o.n) },        .{ .name = "M", .value = @intCast(o.m) },
+            .{ .name = "MR", .value = @intCast(rows) },      .{ .name = "XS", .value = @intCast(if (o.xs == 0) o.k else o.xs) },
+            .{ .name = "OS", .value = @intCast(if (o.os == 0) o.n else o.os) }, .{ .name = "ACT", .value = @intFromEnum(o.act) },
+            .{ .name = "HC", .value = @intCast(o.hc) },      .{ .name = "LOW", .value = @intCast(o.low) },
+            .{ .name = "PICKS", .value = @intCast(o.picks) }, .{ .name = "XDIV", .value = @intCast(if (o.own_rows) 1 else @max(o.picks, 1)) },
+            .{ .name = "PAIR", .value = @intFromBool(o.pair) }, .{ .name = "CH", .value = @intCast(conv.ch) },
+            .{ .name = "TAPS", .value = @intCast(@max(conv.taps, 2)) }, .{ .name = "SLOTS", .value = @intCast(@max(conv.slots, 1)) },
+            .{ .name = "SLOT", .value = @intCast(@max(conv.slot, 1)) },
+        };
+        const p = try self.get("matvec", &macros);
+        return .{ .pipeline = p, .groups = .{ (o.n + 63) / 64, 1, instances }, .group = .{ 64, 1, 1 } };
     }
 
     /// Bytes of codebook a type's `dp4a` kernel stages in shared memory (kernels/cuda/dp4a.cuh), or null where it has
@@ -289,6 +313,15 @@ pub const Kernels = struct {
     /// normed streams, 3 out [m, dim].
     pub fn hcMix(self: *Kernels, ty: GgmlType, low: usize, dim: usize, hc: usize, m: usize, xs: usize) !Launch {
         if (metal.is_cuda) return self.hcMixCuda(ty, low, dim, hc, m, xs);
+        if (metal.is_web) {
+            // One thread per output (the WGSL takes its output from the global index), not the Metal simdgroups.
+            const macros = [_]Macro{
+                .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(low) },
+                .{ .name = "M", .value = @intCast(m) },     .{ .name = "XS", .value = @intCast(xs) },
+                .{ .name = "HC", .value = @intCast(hc) },   .{ .name = "DIM", .value = @intCast(dim) },
+            };
+            return .{ .pipeline = try self.get("hc_mix", &macros), .groups = .{ (dim + 63) / 64, 1, 1 }, .group = .{ 64, 1, 1 } };
+        }
         const raw_unit = unitElems(ty);
         const want_slices = wantsSlices(raw_unit, low);
         // On GPUs with Dynamic Caching (M3+), packing wide-unit K-quants (e.g. Q4_K UNIT=64 -> 2 outputs/simdgroup)
@@ -475,17 +508,17 @@ pub const Kernels = struct {
     /// The pipeline of function `file`'s stem in `file`.metal under `macros`, compiled on first use. Thread-safe.
     pub fn get(self: *Kernels, comptime file: []const u8, macros: []const Macro) !metal.Pipeline {
         var kbuf: [512]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&kbuf);
-        try w.writeAll(file);
-        for (macros) |m| try w.print("|{s}={d}", .{ m.name, m.value });
-        const key = w.buffered();
+        var n = (try std.fmt.bufPrint(&kbuf, "{s}", .{file})).len;
+        for (macros) |m| n += (try std.fmt.bufPrint(kbuf[n..], "|{s}={d}", .{ m.name, m.value })).len;
+        const key = kbuf[0..n];
 
         self.lock.lock();
         if (self.pipelines.get(key)) |p| {
             self.lock.unlock();
             return p;
         }
-        const src = self.source(if (metal.is_cuda) "cuda/" ++ file ++ ".cu" else file ++ ".metal") catch |e| {
+        // On the web a kernel is its name: the page fetches kernels/webgpu/<name>.wgsl and builds it with the macros.
+        const src = if (metal.is_web) file else self.source(if (metal.is_cuda) "cuda/" ++ file ++ ".cu" else file ++ ".metal") catch |e| {
             self.lock.unlock();
             return e;
         };
@@ -495,7 +528,7 @@ pub const Kernels = struct {
         defer pool.close();
         var diag: []const u8 = "";
         const lib = self.dev.library(src, macros, &diag) catch |e| {
-            std.debug.print("kernel {s}: {s}\n", .{ key, diag });
+            os.print("kernel {s}: {s}\n", .{ key, diag });
             return e;
         };
         defer metal.release(lib);

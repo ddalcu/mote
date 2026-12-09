@@ -80,8 +80,11 @@ pub const Tensor = struct {
     dims: [4]u64,
     n_dims: u32,
     ty: GgmlType,
+    /// The tensor's bytes, mapped (native). Empty on the web, where the tensor is read from its shard (File.bytes).
     data: []const u8,
-    /// The shard holding `data` and its byte offset there.
+    /// Its size in bytes (0 for a type without a decoder).
+    size: u64 = 0,
+    /// The shard holding the tensor and its byte offset there.
     shard: u32 = 0,
     offset: u64 = 0,
 
@@ -168,6 +171,8 @@ pub fn architecture(path: [*:0]const u8, buf: *[128]u8) ?[]const u8 {
 
 pub const Map = []align(std.heap.page_size_min) const u8;
 
+const web = @import("gpu.zig").is_web;
+
 pub const File = struct {
     arena: std.heap.ArenaAllocator,
     kv: std.StringHashMapUnmanaged(Value) = .empty,
@@ -179,6 +184,24 @@ pub const File = struct {
     /// A split set's first shard (`<stem>-00001-of-0000N.gguf`) opens the whole set.
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !File {
         return openWithPle(allocator, path, null);
+    }
+
+    /// The browser's open: each shard as its header (the bytes up to its tensor data), named by the page, which reads
+    /// the tensor data from the file as it is needed (`bytes`). Shard 0 is the model's file.
+    pub fn openHeaders(allocator: std.mem.Allocator, names: []const [:0]const u8, headers: []const []const u8) !File {
+        var f = File{ .arena = std.heap.ArenaAllocator.init(allocator), .paths = names };
+        errdefer f.deinit();
+        try f.parse(headers[0], 0);
+        for (headers[1..], 1..) |h, shard| try f.mergeShard(allocator, h, @intCast(shard));
+        return f;
+    }
+
+    /// `out.len` bytes of tensor `t` from byte `at` of its data: a slice of its mapping (native; `out` unused), or on
+    /// the web, read from its shard into `out`.
+    pub fn bytesAt(f: *const File, t: Tensor, at: u64, out: []u8) []const u8 {
+        if (!web) return t.data[@intCast(at)..][0..out.len];
+        @import("web_gpu.zig").readInto(f.paths[t.shard], t.offset + at, out);
+        return out;
     }
 
     /// Opens `path` and its remaining shards. When `ple` is given it replaces the last shard (or appends to a
@@ -235,11 +258,11 @@ pub const File = struct {
         return f;
     }
 
-    fn mergeShard(f: *File, allocator: std.mem.Allocator, map: Map, shard: u32) !void {
+    fn mergeShard(f: *File, allocator: std.mem.Allocator, bytes_: []const u8, shard: u32) !void {
         const a = f.arena.allocator();
         var part = File{ .arena = std.heap.ArenaAllocator.init(allocator) };
         defer part.arena.deinit();
-        try part.parse(map, shard);
+        try part.parse(bytes_, shard);
         for (part.tensors.keys(), part.tensors.values()) |name, t| {
             const gop = try f.tensors.getOrPut(a, name);
             if (gop.found_existing) return error.DuplicateKey;
@@ -296,7 +319,7 @@ pub const File = struct {
         const n_tensors = try r.num(u64);
         const n_kv = try r.num(u64);
 
-        for (0..n_kv) |_| {
+        for (0..@intCast(n_kv)) |_| {
             const key = try r.string();
             const gop = try f.kv.getOrPut(a, key);
             if (gop.found_existing) return error.DuplicateKey;
@@ -325,15 +348,18 @@ pub const File = struct {
             if (t.ty.supported()) {
                 if (t.dims[0] % t.ty.blockElems() != 0) return error.BadTensor;
                 const size = t.elems() / t.ty.blockElems() * t.ty.blockBytes();
-                if (t.offset > bytes.len or size > bytes.len - t.offset) return error.Truncated;
-                t.data = bytes[@intCast(t.offset)..][0..@intCast(size)];
+                t.size = size;
+                if (!web) {
+                    if (t.offset > bytes.len or size > bytes.len - t.offset) return error.Truncated;
+                    t.data = bytes[@intCast(t.offset)..][0..@intCast(size)];
+                }
             }
             try f.tensors.put(a, p.name, t);
         }
     }
 
     pub fn deinit(self: *File) void {
-        for (self.maps) |m| std.posix.munmap(m);
+        if (!web) for (self.maps) |m| std.posix.munmap(m);
         self.arena.deinit();
     }
 

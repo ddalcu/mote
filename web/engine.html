@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>mote · engine test</title>
+<input id="files" type="file" multiple>
+<pre id="out">pick the model's shards</pre>
+<script type="module">
+import * as engine from './engine.js';
+import { fileEntry } from './runtime.js';
+
+const out = document.getElementById('out');
+const log = (s) => { console.log(s); out.textContent += '\n' + s; };
+
+// For the test driver: a greedy reply to `prompt`, as { text, tokens, seconds, tokPerSec }.
+window.gen = async (prompt, max = 64) => {
+  let text = '';
+  const { tokens, seconds } = await engine.generate(prompt, max, (s) => { text += s; });
+  const result = { text, tokens, seconds, tokPerSec: tokens / seconds };
+  log(`generated ${tokens} tokens in ${seconds.toFixed(1)} s (${result.tokPerSec.toFixed(2)} tok/s)`);
+  window.result = result;
+  return result;
+};
+
+document.getElementById('files').addEventListener('change', async (e) => {
+  try {
+    log('booting…');
+    const t0 = performance.now();
+    await engine.load([...e.target.files].map(fileEntry), log);
+    log(`model loaded in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+    log('ready');
+  } catch (err) {
+    log('error: ' + (err && err.stack ? err.stack : err));
+  }
+});
+</script>

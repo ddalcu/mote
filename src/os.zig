@@ -2,14 +2,29 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+/// The browser build: no libc, no threads, no files. The page gives the clock; the rest is a no-op or serial.
+const web = builtin.cpu.arch == .wasm32;
+
+/// Formatted write to stderr (a debugging aid); on the web, to the page's log.
+pub fn print(comptime fmt: []const u8, args: anytype) void {
+    if (web) {
+        var buf: [512]u8 = undefined;
+        @import("web_gpu.zig").say(std.fmt.bufPrint(&buf, fmt, args) catch return);
+        return;
+    }
+    std.debug.print(fmt, args);
+}
+
 /// Formatted write to stdout.
 pub fn out(comptime fmt: []const u8, args: anytype) void {
+    if (web) return;
     var buf: [4096]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
     writeAll(1, s);
 }
 
 pub fn writeAll(fd: c_int, bytes: []const u8) void {
+    if (web) return;
     var done: usize = 0;
     while (done < bytes.len) {
         const n = std.c.write(fd, bytes.ptr + done, bytes.len - done);
@@ -19,6 +34,7 @@ pub fn writeAll(fd: c_int, bytes: []const u8) void {
 }
 
 pub fn nowNs() u64 {
+    if (web) return @intFromFloat(@import("web_gpu.zig").now() * std.time.ns_per_ms);
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
@@ -26,6 +42,7 @@ pub fn nowNs() u64 {
 
 /// Seconds since the Unix epoch.
 pub fn unixTime() i64 {
+    if (web) return 0;
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.REALTIME, &ts);
     return ts.sec;
@@ -37,6 +54,7 @@ pub fn msSince(t0: u64) f64 {
 
 /// Bytes of the file at `path`, null if there is none.
 pub fn statSize(path: [*:0]const u8) ?u64 {
+    if (web) return null;
     const fd = std.c.open(path, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
     if (fd < 0) return null;
     defer _ = std.c.close(fd);
@@ -53,6 +71,7 @@ pub fn fileSize(path: []const u8) usize {
 
 /// The whole file at `path`, caller frees.
 pub fn readFile(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (web) return error.FileNotFound;
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const z = try std.fmt.bufPrintSentinel(&pbuf, "{s}", .{path}, 0);
     const fd = std.c.open(z, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
@@ -73,6 +92,7 @@ pub fn readFile(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
 
 /// Makes the directories above the file at `path`.
 pub fn makeDirs(path: [:0]u8) void {
+    if (web) return;
     var at: usize = 1;
     while (std.mem.indexOfScalarPos(u8, path, at, '/')) |slash| : (at = slash + 1) {
         path[slash] = 0;
@@ -84,6 +104,7 @@ pub fn makeDirs(path: [:0]u8) void {
 /// The directory holding the running executable (no trailing slash), symlinks resolved: a package manager
 /// puts `bin/mote` beside `libexec/mote`, and `kernels/` is beside the binary, not the link.
 pub fn exeDir(buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
+    if (web) return error.BadPath;
     if (builtin.os.tag == .macos) {
         var n: u32 = buf.len;
         if (_NSGetExecutablePath(buf, &n) != 0) return error.NameTooLong;
@@ -112,6 +133,7 @@ extern "c" fn _NSGetExecutablePath(buf: [*]u8, size: *u32) c_int;
 
 /// `bytes` into the file at `path`, whole or not at all: written beside it and renamed over it.
 pub fn writeFileAtomic(path: []const u8, bytes: []const u8) void {
+    if (web) return;
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     var tbuf: [std.fs.max_path_bytes]u8 = undefined;
     const z = std.fmt.bufPrintSentinel(&pbuf, "{s}", .{path}, 0) catch return;
@@ -123,7 +145,11 @@ pub fn writeFileAtomic(path: []const u8, bytes: []const u8) void {
     if (std.c.rename(t, z) != 0) _ = std.c.unlink(t);
 }
 
-pub const Mutex = struct {
+pub const Mutex = if (web) struct {
+    pub fn lock(_: *Mutex) void {}
+
+    pub fn unlock(_: *Mutex) void {}
+} else struct {
     m: std.c.pthread_mutex_t = .{},
 
     pub fn lock(self: *Mutex) void {
@@ -138,6 +164,10 @@ pub const Mutex = struct {
 /// Runs `work(ctx, i)` for every i below `count`, over all the CPUs, and returns when the last is done: GCD's
 /// dispatch_apply on macOS, a pool of workers kept waiting between calls elsewhere.
 pub fn parallelFor(count: usize, ctx: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void {
+    if (web) {
+        for (0..count) |i| work(ctx, i);
+        return;
+    }
     if (builtin.os.tag == .macos) return dispatch_apply_f(count, null, ctx, work);
     pool.run(count, ctx, work);
 }
