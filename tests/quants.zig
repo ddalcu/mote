@@ -51,13 +51,30 @@ const Gpu = struct {
         gpa.destroy(g);
     }
 
-    /// Runs one launch over `bufs` (bound in order, at `offsets`) and waits.
-    fn run(g: *Gpu, l: kernels.Launch, bufs: []const metal.Buffer, offsets: []const usize) !void {
-        const c = g.dev.commands();
-        for (bufs, offsets, 0..) |b, off, i| c.setBuffer(b, off, i);
-        c.launch(l);
+    /// A zeroed buffer the host reads and writes: `run` moves it to the GPU and back.
+    fn buffer(g: *Gpu, len: usize) !metal.Buffer {
+        return g.dev.hostBuffer(len);
+    }
+
+    /// Runs one launch over `bufs` (bound in order, at `offsets`; a null leaves its index unbound, as a kernel without
+    /// that argument wants on CUDA, where the bound buffers are the arguments in order) and waits: each buffer with a
+    /// host copy goes to the GPU before the launch and comes back after it.
+    fn run(g: *Gpu, l: kernels.Launch, bufs: []const ?metal.Buffer, offsets: []const usize) !void {
+        var c = g.dev.commands();
+        for (bufs) |ob| if (ob) |b| if (hosted(b)) g.dev.publish(b, 0, b.len());
+        // The pipeline first: on CUDA it clears the buffers bound before it.
+        c.setPipeline(l.pipeline);
+        for (bufs, offsets, 0..) |ob, off, i| if (ob) |b| c.setBuffer(b, off, i);
+        c.dispatch(l.groups, l.group);
+        for (bufs) |ob| if (ob) |b| if (hosted(b)) g.dev.fetch(b, 0, b.len());
         c.commit();
         try c.wait();
+    }
+
+    /// Whether `b` has a host copy: every Metal buffer is the host's; on CUDA a `bufferNoCopy` is the card's alone.
+    fn hosted(b: metal.Buffer) bool {
+        if (metal.is_cuda) return b.host != null;
+        return true;
     }
 };
 
@@ -92,12 +109,12 @@ test "GPU dequant equals the CPU reference for every type" {
     var prng = std.Random.DefaultPrng.init(3);
     inline for (all_types) |ty| {
         const n = 4096;
-        const w = try g.dev.buffer(n / ty.blockElems() * ty.blockBytes());
+        const w = try g.buffer(n / ty.blockElems() * ty.blockBytes());
         defer w.deinit();
         const ref = try gpa.alloc(f32, n);
         defer gpa.free(ref);
         try makeWeight(ty, prng.random(), n, 1, w.bytes(), ref);
-        const o = try g.dev.buffer(n * 4);
+        const o = try g.buffer(n * 4);
         defer o.deinit();
         try g.run(try g.ks.dequant(ty, n), &.{ w, o }, &.{ 0, 0 });
         for (o.as(f32)[0..n], ref, 0..) |got, want, i| {
@@ -111,11 +128,11 @@ test "GPU dequant equals the CPU reference for every type" {
 
 /// out = x w^T on the GPU against a CPU dot product over `ref`, to 1e-5 of the sum of magnitudes.
 fn checkMatvec(g: *Gpu, ty: GgmlType, k: usize, n: usize, m: usize, w: metal.Buffer, w_off: usize, ref: []const f32, rng: std.Random) !void {
-    const x = try g.dev.buffer(m * k * 4);
+    const x = try g.buffer(m * k * 4);
     defer x.deinit();
     const xv = x.as(f32)[0 .. m * k];
     for (xv) |*v| v.* = rng.float(f32) - 0.5;
-    const o = try g.dev.buffer(m * n * 4);
+    const o = try g.buffer(m * n * 4);
     defer o.deinit();
     try g.run(try g.ks.matvec(.{ .ty = ty, .k = k, .n = n, .m = m }), &.{ w, x, o }, &.{ w_off, 0, 0 });
     const got = o.as(f32);
@@ -136,11 +153,11 @@ fn checkMatvec(g: *Gpu, ty: GgmlType, k: usize, n: usize, m: usize, w: metal.Buf
 /// out = silu(x w[0]^T) * (x w[1]^T), a SwiGLU's two weights in one matvec, against the CPU's: each factor to 1e-5
 /// of its sum of magnitudes.
 fn checkPair(g: *Gpu, ty: GgmlType, k: usize, n: usize, m: usize, w: [2]metal.Buffer, ref: [2][]const f32, rng: std.Random) !void {
-    const x = try g.dev.buffer(m * k * 4);
+    const x = try g.buffer(m * k * 4);
     defer x.deinit();
     const xv = x.as(f32)[0 .. m * k];
     for (xv) |*v| v.* = rng.float(f32) - 0.5;
-    const o = try g.dev.buffer(m * n * 4);
+    const o = try g.buffer(m * n * 4);
     defer o.deinit();
     try g.run(try g.ks.matvec(.{ .ty = ty, .k = k, .n = n, .m = m, .pair = true }), &.{ w[0], x, o, w[1] }, &.{ 0, 0, 0, 0 });
     const got = o.as(f32);
@@ -174,13 +191,13 @@ test "matvec equals a CPU dot product: every type, 1-8 activation rows, striped 
         for (shapes) |shape| {
             const k = shape[0];
             const n = shape[1];
-            const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+            const w = try g.buffer(kernels.rowBytes(ty, k) * n);
             defer w.deinit();
             const ref = try gpa.alloc(f32, k * n);
             defer gpa.free(ref);
             try makeWeight(ty, rng, k, n, w.bytes(), ref);
             for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8 }) |m| try checkMatvec(g, ty, k, n, m, w, 0, ref, rng);
-            const up = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+            const up = try g.buffer(kernels.rowBytes(ty, k) * n);
             defer up.deinit();
             const up_ref = try gpa.alloc(f32, k * n);
             defer gpa.free(up_ref);
@@ -191,6 +208,7 @@ test "matvec equals a CPU dot product: every type, 1-8 activation rows, striped 
 }
 
 test "qgemm equals a CPU dot product: every type, ragged rows and outputs, each activation" {
+    if (metal.is_cuda) return error.SkipZigTest; // CUDA has no qgemm kernel (no kernels/cuda/qgemm.cu).
     const pool = metal.Pool.open();
     defer pool.close();
     const g = try Gpu.init();
@@ -204,22 +222,22 @@ test "qgemm equals a CPU dot product: every type, ragged rows and outputs, each 
             const k = shape[0];
             const n = shape[1];
             const rows = shape[2];
-            const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+            const w = try g.buffer(kernels.rowBytes(ty, k) * n);
             defer w.deinit();
             const ref = try gpa.alloc(f32, k * n);
             defer gpa.free(ref);
             try makeWeight(ty, rng, k, n, w.bytes(), ref);
-            const a = try g.dev.buffer(rows * k * 2);
+            const a = try g.buffer(rows * k * 2);
             defer a.deinit();
             const av = a.as(f16)[0 .. rows * k];
             for (av) |*v| v.* = @floatCast((rng.float(f32) - 0.5) / 4);
-            const aux = try g.dev.buffer(rows * n * 4);
+            const aux = try g.buffer(rows * n * 4);
             defer aux.deinit();
             for (aux.as(f32)[0 .. rows * n]) |*v| v.* = rng.float(f32) * 4 - 2;
-            const ctl = try g.dev.buffer(16);
+            const ctl = try g.buffer(16);
             defer ctl.deinit();
             ctl.as(u32)[1] = @intCast(rows);
-            const o = try g.dev.buffer(rows * n * 4);
+            const o = try g.buffer(rows * n * 4);
             defer o.deinit();
             const hc = 4;
             const low = n / 2;
@@ -260,7 +278,8 @@ fn silu(v: f64) f64 {
 test "the expert gather equals a CPU dot product: every type, ragged runs, each output" {
     try expertGather(kernels.MOE_TILE_ROWS);
     try expertGather(kernels.MOE_SIMD_TILE_ROWS);
-    try expertGather(kernels.MOE_SMALL_TILE_ROWS);
+    // CUDA's short-chunk tile (src/model.zig): its kernels take tiles of 16, 32 or 64 rows.
+    try expertGather(if (metal.is_cuda) kernels.MOE_CUDA_SMALL_TILE_ROWS else kernels.MOE_SMALL_TILE_ROWS);
 }
 
 fn expertGather(comptime tr: usize) !void {
@@ -277,7 +296,7 @@ fn expertGather(comptime tr: usize) !void {
     const cases = [_][experts]usize{ .{ 0, 3, 2 * tr + 5, tr, 37 }, .{ 5, 0, 9, 0, 1 } };
     inline for (all_types) |ty| {
         const bank = kernels.rowBytes(ty, k) * n * experts;
-        const banks = [2]metal.Buffer{ try g.dev.buffer(bank), try g.dev.buffer(bank) };
+        const banks = [2]metal.Buffer{ try g.buffer(bank), try g.buffer(bank) };
         defer for (banks) |b| b.deinit();
         var refs: [2][]f32 = undefined;
         for (&refs, banks) |*ref, b| {
@@ -288,17 +307,35 @@ fn expertGather(comptime tr: usize) !void {
         for (cases) |counts| {
             var total: usize = 0;
             for (counts) |c| total += c;
-            const x = try g.dev.buffer(@max(total, tr) * k * 2);
+            const x = try g.buffer(@max(total, tr) * k * 2);
             defer x.deinit();
             const xv = x.as(f16)[0 .. total * k];
             // Small: the paired output, a product of two sums, has to fit a half.
             for (xv) |*v| v.* = @floatCast((rng.float(f32) - 0.5) / 16);
+            // A type the bank multiplies in integers (CUDA) reads x as `quantX`'s records, a sorted pair's own (xt 0),
+            // quantized on the GPU as src/model.zig's `quantize` does.
+            const int = kernels.Kernels.intMma(ty);
+            const xq = try g.buffer(if (int) @max(total, tr) * (k / 32) * 48 else 16);
+            defer xq.deinit();
+            if (int) try g.run(try g.ks.quantX(k, k, total, true), &.{ x, xq }, &.{ 0, 0 });
+            const xin = if (int) xq else x;
+            // The x the bank multiplies, for the CPU's dots: the halfs or, quantized, the records' values. A record
+            // (kernels/cuda/quant_x.cu) is 32 bytes of int8s in order, then the slice's scale as an f32.
+            const xs = try gpa.alloc(f32, total * k);
+            defer gpa.free(xs);
+            if (int) {
+                for (0..total * k / 32) |sl| {
+                    const rec = xq.bytes()[sl * 48 ..][0..48];
+                    const d: f32 = @bitCast(std.mem.readInt(u32, rec[32..36], .little));
+                    for (xs[sl * 32 ..][0..32], rec[0..32]) |*v, q| v.* = d * @as(f32, @floatFromInt(@as(i8, @bitCast(q))));
+                }
+            } else for (xs, xv) |*v, h| v.* = h;
             // Sorted place i holds pair order[i]; the picks are by pair.
-            const order = try g.dev.buffer(total * 4);
+            const order = try g.buffer(total * 4);
             defer order.deinit();
-            const pick = try g.dev.buffer(total * 8);
+            const pick = try g.buffer(total * 8);
             defer pick.deinit();
-            const runs = try g.dev.buffer(2 * (experts + 1) * 4);
+            const runs = try g.buffer(2 * (experts + 1) * 4);
             defer runs.deinit();
             const ord = order.as(u32)[0..total];
             for (ord, 0..) |*o, i| o.* = @intCast(i);
@@ -323,7 +360,7 @@ fn expertGather(comptime tr: usize) !void {
             }
             runs.as(i32)[experts] = @intCast(total);
             runs.as(i32)[2 * experts + 1] = @intCast(tile);
-            const out = try g.dev.buffer(total * n * 4);
+            const out = try g.buffer(total * n * 4);
             defer out.deinit();
             // The dots of place i with both banks, and the sums of their magnitudes: halfs carry 11 bits.
             const dots = try gpa.alloc([2][2]f64, total * n);
@@ -331,7 +368,7 @@ fn expertGather(comptime tr: usize) !void {
             for (0..total) |i| for (0..n) |r| for (refs, 0..) |ref, b| {
                 var sum: f64 = 0;
                 var scale: f64 = 0;
-                for (xv[i * k ..][0..k], ref[(expert_of[i] * n + r) * k ..][0..k]) |a, w| {
+                for (xs[i * k ..][0..k], ref[(expert_of[i] * n + r) * k ..][0..k]) |a, w| {
                     sum += @as(f64, a) * w;
                     scale += @abs(@as(f64, a) * w);
                 }
@@ -344,10 +381,11 @@ fn expertGather(comptime tr: usize) !void {
                     .sums => .none,
                     .own => .weigh,
                     .paired => .swiglu,
-                }, mode == .paired, tr);
+                }, mode == .paired, tr, 0);
                 // A tile past the last returns.
                 l.groups[1] = tile + 1;
-                try g.run(l, &.{ x, banks[0], out, banks[1], pick, order, runs }, &.{ 0, 0, 0, 0, 0, 0, 0 });
+                // The up bank only for the pair: the other two take no buffer 3.
+                try g.run(l, &.{ xin, banks[0], out, if (mode == .paired) banks[1] else null, pick, order, runs }, &.{ 0, 0, 0, 0, 0, 0, 0 });
                 for (0..total) |i| for (0..n) |r| {
                     const d = dots[i * n + r];
                     const got: f64, const want: f64, const tol: f64 = switch (mode) {
