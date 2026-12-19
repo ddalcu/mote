@@ -708,6 +708,11 @@ pub const Model = struct {
         const hp = md.hp;
         const r = md.chunk_rows;
         const streams = hp.hc * hp.dim;
+        // The MTP head's input a token (kernels/mtp_in.metal): a [embedding | stream] row of 2 dim for each stream.
+        const head_in = hp.hc * 2 * hp.dim;
+        // The widest a chunk's integer gemm quantizes a token into `qx`: the streams (the hyper-connections' down
+        // projections), or with the MTP head its `eh`, which nextn.eh_proj reads as `hc` rows of 2 dim (`per`).
+        const qx_row = if (hp.mtp) @max(streams, head_in) else streams;
         // The largest weight a chunk forward multiplies whole: the token embedding and the output head stay out.
         var widest: usize = 0;
         for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
@@ -742,7 +747,7 @@ pub const Model = struct {
             .route = try f(d, r * hp.experts),
             .pick = try f(d, r * hp.picks * 2),
             .xq = try d.buffer(xq_bytes),
-            .qx = try d.buffer(if (metal.is_cuda) r * (streams / 32) * 48 else 16),
+            .qx = try d.buffer(if (metal.is_cuda) r * (qx_row / 32) * 48 else 16),
             .qh = try d.buffer(if (metal.is_cuda) r * hp.picks * (hp.ffn / 32) * 48 else 16),
             .shared_gate = try f(d, r),
             .sh_gate = try f(d, r * hp.shared_ffn),
@@ -760,7 +765,7 @@ pub const Model = struct {
             .gn = try f(d, r * streams),
             .logits = try d.hostBuffer(max_rows * hp.vocab * 4),
             .stats = try d.hostBuffer(max_rows * 2 * ((hp.vocab + chunk - 1) / chunk) * 4),
-            .eh = try d.buffer(if (hp.mtp) r * hp.hc * 2 * hp.dim * 2 else 16),
+            .eh = try d.buffer(if (hp.mtp) r * head_in * 2 else 16),
             .xh = try d.buffer(r * hp.dim * 2),
             .ah = try d.buffer(r * streams * 2),
             .wh = try d.buffer(widest * 2),
