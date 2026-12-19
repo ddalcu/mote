@@ -24,7 +24,9 @@ extern "C" __global__ void moe_route(const float *logits, Pick *pick, const floa
     __shared__ uint sg_id[8 * PICKS];
     __shared__ float part[8];
 
-    float v = l[tid];
+    // A NaN logit never equals the warp max, so a warp with fewer than PICKS finite logits would leave a round with
+    // no winner and its sg_val / sg_id slot unwritten. fmaxf counts a NaN as -inf; any other logit is unchanged.
+    float v = fmaxf(l[tid], NEG_INF);
     for (uint k = 0; k < PICKS; k++) {
         const float mx = warp_max(v);
         const uint win = __reduce_min_sync(FULL_MASK, v == mx ? lane : 32u);
