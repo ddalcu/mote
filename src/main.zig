@@ -27,6 +27,8 @@ const usage =
     \\         a pack by name (UD-IQ2_XXS, GSQ-RCO-IQ3_S, ...): the one on this Mac, or downloaded
     \\         --ctx: as many tokens as the memory holds unless given, 131072 at most
     \\         images need the model's vision tower: --mmproj, or an mmproj*.gguf beside the model or a directory up
+    \\         --kv-tq 6/8: experimental TurboQuant KV cache (6-bit packed codes, or 8-bit codes, each with an f16 norm) instead of fp16
+    \\         --kv-tq-k N --kv-tq-v N: the key and value sides independently (0 fp16, 6 or 8); --kv-tq N sets both
     \\         --ple: optional override for a separate n-gram table (auto-resolved from ngram/Qwen4-35B-A3B-ngram-*.gguf)
     \\       mote models                     the packs: which this Mac has, which it can hold; download one
     \\       mote dump <model.gguf>          list metadata and tensors
@@ -54,9 +56,51 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "tower") and args.items.len >= 4) {
         return tower(gpa, args.items[1], args.items[2], args.items[3], if (args.items.len > 4) try std.fmt.parseInt(usize, args.items[4], 10) else 2048);
     }
+    // Parse the global flags before dispatching, so that --kv-tq/--bin reach the logits path; the loop below
+    // only handles the serve path, where the model is the first positional and the rest are flags.
+    // `pos` collects the non-flag positionals (flags and their values dropped), so a trailing
+    // `--kv-tq 6` is not mistaken for the logits `rows` argument.
+    var kv_tq_k: u32 = 0;
+    var kv_tq_v: u32 = 0;
+    var bin_dir: ?[]const u8 = null;
+    var dump_kv: ?[]const u8 = null;
+    var pos: std.ArrayList([]const u8) = .empty;
     const drafts = std.mem.eql(u8, cmd, "drafts");
-    if ((drafts or std.mem.eql(u8, cmd, "logits")) and args.items.len >= 3) {
-        return logits(gpa, args.items[1], args.items[2], if (args.items.len > 3) try std.fmt.parseInt(usize, args.items[3], 10) else 1, drafts);
+    var fi: usize = 0;
+    while (fi < args.items.len) : (fi += 1) {
+        if (std.mem.eql(u8, args.items[fi], "--kv-tq")) {
+            fi += 1;
+            if (fi >= args.items.len) return out("--kv-tq needs a value\n", .{});
+            const n = try std.fmt.parseInt(u32, args.items[fi], 10);
+            if (n != 0 and n != 6 and n != 8) return out("--kv-tq is 0 (fp16), 6 (6-bit) or 8 (8-bit)\n", .{});
+            kv_tq_k = n;
+            kv_tq_v = n;
+        } else if (std.mem.eql(u8, args.items[fi], "--kv-tq-k")) {
+            fi += 1;
+            if (fi >= args.items.len) return out("--kv-tq-k needs a value\n", .{});
+            const n = try std.fmt.parseInt(u32, args.items[fi], 10);
+            if (n != 0 and n != 6 and n != 8) return out("--kv-tq-k is 0 (fp16), 6 (6-bit) or 8 (8-bit)\n", .{});
+            kv_tq_k = n;
+        } else if (std.mem.eql(u8, args.items[fi], "--kv-tq-v")) {
+            fi += 1;
+            if (fi >= args.items.len) return out("--kv-tq-v needs a value\n", .{});
+            const n = try std.fmt.parseInt(u32, args.items[fi], 10);
+            if (n != 0 and n != 6 and n != 8) return out("--kv-tq-v is 0 (fp16), 6 (6-bit) or 8 (8-bit)\n", .{});
+            kv_tq_v = n;
+        } else if (std.mem.eql(u8, args.items[fi], "--bin")) {
+            fi += 1;
+            if (fi >= args.items.len) return out("--bin needs a directory\n", .{});
+            bin_dir = args.items[fi];
+        } else if (std.mem.eql(u8, args.items[fi], "--dump-kv")) {
+            fi += 1;
+            if (fi >= args.items.len) return out("--dump-kv needs a path\n", .{});
+            dump_kv = args.items[fi];
+        } else {
+            try pos.append(gpa, args.items[fi]);
+        }
+    }
+    if ((drafts or (pos.items.len > 0 and std.mem.eql(u8, pos.items[0], "logits"))) and pos.items.len >= 3) {
+        return logits(gpa, pos.items[1], pos.items[2], if (pos.items.len > 3) try std.fmt.parseInt(usize, pos.items[3], 10) else 1, drafts, bin_dir, kv_tq_k, kv_tq_v, dump_kv);
     }
 
     var path: ?[]const u8 = null;
@@ -78,6 +122,29 @@ pub fn main(init: std.process.Init) !void {
             vision_on = false;
         } else if (std.mem.eql(u8, arg, "--no-agent")) {
             in_agent = false;
+        } else if (std.mem.eql(u8, arg, "--kv-tq")) {
+            i += 1;
+            if (i >= args.items.len) return out("--kv-tq needs a value\n", .{});
+            const n = try std.fmt.parseInt(u32, args.items[i], 10);
+            if (n != 0 and n != 6 and n != 8) return out("--kv-tq is 0 (fp16), 6 (6-bit) or 8 (8-bit)\n", .{});
+            kv_tq_k = n;
+            kv_tq_v = n;
+        } else if (std.mem.eql(u8, arg, "--kv-tq-k")) {
+            i += 1;
+            if (i >= args.items.len) return out("--kv-tq-k needs a value\n", .{});
+            const n = try std.fmt.parseInt(u32, args.items[i], 10);
+            if (n != 0 and n != 6 and n != 8) return out("--kv-tq-k is 0 (fp16), 6 (6-bit) or 8 (8-bit)\n", .{});
+            kv_tq_k = n;
+        } else if (std.mem.eql(u8, arg, "--kv-tq-v")) {
+            i += 1;
+            if (i >= args.items.len) return out("--kv-tq-v needs a value\n", .{});
+            const n = try std.fmt.parseInt(u32, args.items[i], 10);
+            if (n != 0 and n != 6 and n != 8) return out("--kv-tq-v is 0 (fp16), 6 (6-bit) or 8 (8-bit)\n", .{});
+            kv_tq_v = n;
+        } else if (std.mem.eql(u8, arg, "--bin")) {
+            i += 1;
+            if (i >= args.items.len) return out("--bin needs a directory\n", .{});
+            bin_dir = args.items[i];
         } else {
             i += 1;
             if (i == args.items.len) return out("{s}", .{usage});
@@ -92,13 +159,13 @@ pub fn main(init: std.process.Init) !void {
             } else return out("{s}", .{usage});
         }
     }
-    return serve(gpa, path, if (in_agent) null else port, ctx, mtp, vision_on, mmproj, ple);
+    return serve(gpa, path, if (in_agent) null else port, ctx, mtp, vision_on, mmproj, ple, kv_tq_k, kv_tq_v);
 }
 
 /// The model at `named`, or the one models.zig picks, as the agent's or behind the API on `port`. `mmproj`: its
 /// vision tower, else one found near it serves. `ple`: optional n-gram table GGUF override.
 /// `ctx` null: as long a context as the memory holds.
-fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mtp: bool, vision_on: bool, mmproj: ?[]const u8, ple: ?[]const u8) !void {
+fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mtp: bool, vision_on: bool, mmproj: ?[]const u8, ple: ?[]const u8, kv_tq_k: u32, kv_tq_v: u32) !void {
     // A name that is not a .gguf file names a pack.
     const path = if (named != null and std.mem.endsWith(u8, named.?, ".gguf")) named.? else try models.pick(gpa, named);
     // The pack's name: its first file's, less the shard count and the extension.
@@ -117,6 +184,8 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mt
     const md = try model.Model.load(gpa, path, ctx, mtp, ple, .{
         .conversations = if (port == null) 1 else @typeInfo(@FieldType(state.Cache, "slots")).array.len,
         .extra = if (tower_file) |file| os.fileSize(file) else 0,
+        .kv_tq_k = kv_tq_k,
+        .kv_tq_v = kv_tq_v,
     });
     try md.warm();
     const f = &md.file;
@@ -216,7 +285,6 @@ fn dump(gpa: std.mem.Allocator, path: []const u8) !void {
     }
 }
 
-
 /// Replays tests/fixtures/oracle.json (tests/gen_oracle.py): every text and conversation must tokenize to the ids
 /// the release's own tokenizer and chat encoder produce.
 fn selftest(gpa: std.mem.Allocator, path: []const u8, oracle_path: []const u8) !void {
@@ -306,23 +374,37 @@ fn weights(gpa: std.mem.Allocator, path: []const u8) !void {
 /// than `max_rows` leaves no logits: the ids then run as chunks up to the last 32, which run and print one by one.
 /// `drafts`: the top 5 are the MTP head's for the token after the next, given the next, and only a forward's last
 /// token has a line.
-fn logits(gpa: std.mem.Allocator, path: []const u8, ids_path: []const u8, rows: usize, drafts: bool) !void {
+fn logits(gpa: std.mem.Allocator, path: []const u8, ids_path: []const u8, rows: usize, drafts: bool, bin_dir: ?[]const u8, kv_tq_k: u32, kv_tq_v: u32, dump_kv: ?[]const u8) !void {
     var ids: std.ArrayList(u32) = .empty;
     var words = std.mem.tokenizeAny(u8, try os.readFile(gpa, ids_path), " ,\n\t");
     while (words.next()) |w| try ids.append(gpa, try std.fmt.parseInt(u32, w, 10));
     var t0 = os.nowNs();
-    const md = try model.Model.load(gpa, path, ids.items.len, drafts, null, .{});
+    const md = try model.Model.load(gpa, path, ids.items.len, drafts, null, .{ .kv_tq_k = kv_tq_k, .kv_tq_v = kv_tq_v });
     var st = try model.State.init(md);
     std.debug.print("load {d:.0} ms\n", .{os.msSince(t0)});
     const chunks = rows > model.max_rows;
     const printed = if (chunks) @min(32, ids.items.len) else ids.items.len;
     var at: usize = 0;
+    var bin: std.ArrayList(f32) = .empty;
+    errdefer bin.deinit(gpa);
     while (at < ids.items.len) {
         const left = ids.items.len - at;
         const n = if (left > printed) @min(rows, md.chunk_rows, left - printed) else if (chunks) 1 else @min(rows, left);
         t0 = os.nowNs();
         try md.forward(&st, ids.items[at..][0..n], 0, false);
         std.debug.print("forward {d} rows: {d:.1} ms\n", .{ n, os.msSince(t0) });
+        if (bin_dir != null and n <= model.max_rows) {
+            // Only forwards whose program wrote per-row logits: a chunk forward (n > max_rows)
+            // writes none (its readout is at most one row), so its rows would read past the
+            // max_rows-row logits scratch. The tail n=1 forwards of a chunk run do write one.
+            for (0..n) |m| {
+                if (at + m >= ids.items.len - 1) continue; // last token has no next-token distribution
+                var cands: [5]model.Cand = undefined;
+                const lse = md.top(m, &cands);
+                const row = md.scratch.logits.as(f32)[m * md.hp.vocab ..][0..md.hp.vocab];
+                for (row) |lg| try bin.append(gpa, lg - lse);
+            }
+        }
         if (left <= printed) for (0..n) |m| {
             if (drafts) {
                 if (m != n - 1 or left == n) continue;
@@ -335,6 +417,47 @@ fn logits(gpa: std.mem.Allocator, path: []const u8, ids_path: []const u8, rows: 
             out("\n", .{});
         };
         at += n;
+    }
+    if (bin_dir) |bd| {
+        const base = std.fs.path.basename(ids_path);
+        const bin_path = try std.fmt.allocPrint(gpa, "{s}/{s}.bin", .{ bd, base });
+        // The row count is what was dumped, not ids.len - 1: a chunk run only dumps its tail
+        // forwards' positions (see the n <= max_rows gate above), so the header must say so.
+        const rows_dumped: u32 = @intCast(bin.items.len / md.hp.vocab);
+        const data = try gpa.alloc(u8, 18 + bin.items.len * 4);
+        @memcpy(data[0..6], "MOTEL1");
+        std.mem.writeInt(u32, data[6..10], rows_dumped, .little);
+        std.mem.writeInt(u32, data[10..14], @intCast(md.hp.vocab), .little);
+        std.mem.writeInt(u32, data[14..18], @intCast(md.hp.vocab), .little);
+        @memcpy(data[18..], std.mem.sliceAsBytes(bin.items));
+        os.writeFileAtomic(bin_path, data);
+        std.debug.print("wrote {s}: {d} positions x {d} vocab\n", .{ bin_path, rows_dumped, md.hp.vocab });
+    }
+    if (dump_kv) |dpath| {
+        // Dump the fp16 KV cache (needs --kv-tq 0: quantized modes store codes, not vectors).
+        // Layout per side: [token][layer][kv_head][hd] f16, token stride kvStride() halfs.
+        if (kv_tq_k != 0 or kv_tq_v != 0) {
+            std.debug.print("--dump-kv needs fp16 KV (--kv-tq 0); the cache holds codes, not vectors\n", .{});
+        } else {
+            const hp = md.hp;
+            const n_tok = ids.items.len;
+            const stride_half = hp.kvStride();
+            const used = n_tok * stride_half * 2;
+            var outb: std.ArrayList(u8) = .empty;
+            defer outb.deinit(gpa);
+            var hdr: [26]u8 = undefined;
+            @memcpy(hdr[0..6], "MOTEKV");
+            std.mem.writeInt(u32, hdr[6..10], @intCast(n_tok), .little);
+            std.mem.writeInt(u32, hdr[10..14], @intCast(hp.attentions()), .little);
+            std.mem.writeInt(u32, hdr[14..18], @intCast(hp.kv), .little);
+            std.mem.writeInt(u32, hdr[18..22], @intCast(hp.hd), .little);
+            std.mem.writeInt(u32, hdr[22..26], @intCast(stride_half), .little);
+            try outb.appendSlice(gpa, &hdr);
+            try outb.appendSlice(gpa, st.kv_k.bytes()[0..used]);
+            try outb.appendSlice(gpa, st.kv_v.bytes()[0..used]);
+            os.writeFileAtomic(dpath, outb.items);
+            std.debug.print("dumped kv to {s}: {d} tokens x {d} layers x {d} kv heads x {d} hd\n", .{ dpath, n_tok, hp.attentions(), hp.kv, hp.hd });
+        }
     }
     md.report();
 }
