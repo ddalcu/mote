@@ -84,6 +84,7 @@ One reply is generated at a time; other requests wait their turn.
 | `--no-vision` | do not load the vision tower: text only, and its 0.9 GB goes to context |
 | `--mmproj <file>` | the vision tower, when it is not beside the model or one directory up |
 | `--ple <file>` | optional override for a separate n-gram table (auto-resolved from `ngram/Qwen4-35B-A3B-ngram-*.gguf`) |
+| `--kv-tq 6` | experimental TurboQuant KV cache (6-bit codes + f16 norm; `--kv-tq 8` for 8-bit) instead of fp16; see `docs/turboquant-kv.md` |
 | `--no-agent` | serve the API instead of the agent |
 | `--port N` | the API's port, 8080 by default |
 

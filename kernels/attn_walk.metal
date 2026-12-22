@@ -3,8 +3,22 @@
 // one simdgroup took twice as long on an M4 Max). A lane holds HD / 32 dims of its heads' queries and outputs; the
 // keys go by a block at a time, the softmax carried along as in attn_tile.
 // q and out are halfs [row][head][HD], the gate the second half of a head's `qg` row.
-// Macros: HEADS, KV, HD, KVS, BUDGET, RATIO.
+// Macros: HEADS, KV, HD, KVS_K, KVS_V, BUDGET, RATIO, KVTQ_K, KVTQ_V, KV6_K, KV6_V,
+// KV8_K, KV8_V, VECBYTES_K, VECBYTES_V.
 #include "model.h"
+#include "tq.h"
+
+#if KVTQ_K
+typedef uchar kv_k_t;
+#else
+typedef half kv_k_t;
+#endif
+
+#if KVTQ_V
+typedef uchar kv_v_t;
+#else
+typedef half kv_v_t;
+#endif
 
 #define UNROLL _Pragma("clang loop unroll(full)")
 // A simdgroup's query heads.
@@ -13,8 +27,8 @@
 // A lane's dims, in fours.
 #define W (HD / 128)
 
-kernel void attn_walk(const device half *q [[buffer(0)]], const device half *kc [[buffer(1)]],
-                      const device half *vc [[buffer(2)]], const device float *qg [[buffer(3)]],
+kernel void attn_walk(const device half *q [[buffer(0)]], const device kv_k_t *kc [[buffer(1)]],
+                      const device kv_v_t *vc [[buffer(2)]], const device float *qg [[buffer(3)]],
                       device half *out [[buffer(4)]], const device Ctl *ctl [[buffer(5)]],
                       const device uint *sel [[buffer(6)]], uint3 group [[threadgroup_position_in_grid]],
                       ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -30,8 +44,16 @@ kernel void attn_walk(const device half *q [[buffer(0)]], const device half *kc 
     const device uint *blk = sel + m * PICKS;
     const uint head = m * HEADS + (group.y * 2 + sg) * SHARE;
     const uint dim = lane * 4 * W;
+#if KVTQ_K
+    const device uchar *kbase = kc + group.y * VECBYTES_K;
+#else
     const device half *kb = kc + group.y * HD + dim;
+#endif
+#if KVTQ_V
+    const device uchar *vbase = vc + group.y * VECBYTES_V;
+#else
     const device half *vb = vc + group.y * HD + dim;
+#endif
     // exp2 below: the scores in bits.
     const float scale = rsqrt(float(HD)) * 1.44269504089f;
 
@@ -52,10 +74,25 @@ kernel void attn_walk(const device half *q [[buffer(0)]], const device half *kc 
         // Keys past the row's own are masked, but a weight of 0 must not meet a value never written.
         float4 k[RATIO][W], v[RATIO][W];
         UNROLL for (int j = 0; j < RATIO; j++) {
-            const size_t row = size_t(min(block * RATIO + j, last)) * KVS;
+            const size_t rowK = size_t(min(block * RATIO + j, last)) * KVS_K;
+            const size_t rowV = size_t(min(block * RATIO + j, last)) * KVS_V;
             UNROLL for (uint w = 0; w < W; w++) {
-                k[j][w] = float4(*(const device half4 *)(kb + row + 4 * w));
-                v[j][w] = float4(*(const device half4 *)(vb + row + 4 * w));
+#if KV6_K
+                const half4 kh = tq_load6(kbase, rowK, dim + 4 * w, HD);
+#elif KV8_K
+                const half4 kh = tq_load8(kbase, rowK, dim + 4 * w, HD);
+#else
+                const half4 kh = *(const device half4 *)(kb + rowK + 4 * w);
+#endif
+#if KV6_V
+                const half4 vh = tq_load6(vbase, rowV, dim + 4 * w, HD);
+#elif KV8_V
+                const half4 vh = tq_load8(vbase, rowV, dim + 4 * w, HD);
+#else
+                const half4 vh = *(const device half4 *)(vb + rowV + 4 * w);
+#endif
+                k[j][w] = float4(kh.x, kh.y, kh.z, kh.w);
+                v[j][w] = float4(vh.x, vh.y, vh.z, vh.w);
             }
         }
         UNROLL for (uint h = 0; h < SHARE; h++) {
