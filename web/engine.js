@@ -1,12 +1,11 @@
-// The engine in the browser: mote.wasm on the WebGPU runtime (runtime.js). No server: the model's shards are the
-// File objects the page was given, read through the File API.
+// The engine in the browser: mote.wasm on the WebGPU runtime (runtime.js).
+// Both a local File and a static HTTP range server provide read(at, len).
 import { startGpu } from './runtime.js';
 
 const enc = new TextEncoder();
 const HEADER_CAP = 16 << 20; // a shard's header (its metadata and tensor directory) is far under this
 
 let ex = null;
-let gpu = null;
 let decoder = null;
 let onDelta = null;
 
@@ -20,27 +19,31 @@ function toWasm(bytes) {
 
 // A shard served at `url`, read with HTTP Range requests (its size from the HEAD).
 export async function httpEntry(name, url) {
-  const size = Number((await fetch(url, { method: 'HEAD' })).headers.get('Content-Length'));
+  const head = await fetch(url, { method: 'HEAD' });
+  const size = head.ok ? Number(head.headers.get('Content-Length')) : 0;
   return {
     name,
     size,
-    read: async (at, len) => (await fetch(url, { headers: { Range: `bytes=${at}-${at + len - 1}` } })).arrayBuffer(),
+    async read(at, len) {
+      const res = await fetch(url, { headers: { Range: `bytes=${at}-${at + len - 1}` } });
+      if (res.status !== 206 && !(res.ok && at === 0 && len === size)) {
+        await res.body?.cancel();
+        throw new Error('Expected HTTP range support for ' + name);
+      }
+      return res.arrayBuffer();
+    },
   };
 }
 
-// Starts the GPU and the engine, then adds the shards (entries: { name, size, read(at, len) }) and loads the model.
-export async function load(shards, log) {
-  gpu = await startGpu(log, { kernelsUrl: '../kernels/webgpu/' });
-  const { instance } = await WebAssembly.instantiate(await (await fetch('mote.wasm')).arrayBuffer(), gpu.imports);
+// Open the device and add the GGUF headers in the caller's order.
+export async function open(shards, log, tensor) {
+  const wasm = await fetch(new URL('./mote.wasm', import.meta.url));
+  if (!wasm.ok) throw new Error('Build the browser engine with ./build.sh wasm -Doptimize=ReleaseFast');
+  const gpu = await startGpu(log, { kernelsUrl: '../kernels/webgpu/', tensor });
+  const { instance } = await WebAssembly.instantiate(await wasm.arrayBuffer(), gpu.imports);
   ex = instance.exports;
   gpu.setMemory(ex.memory);
-  gpu.setToken((id) => {
-    const p = ex.tokenBytes(id);
-    const text = decoder.decode(new Uint8Array(ex.memory.buffer, p, ex.tokenLen(id)), { stream: true });
-    if (text) onDelta(text);
-  });
-  if (!ex.initGpu()) throw new Error('initGpu failed');
-  for (const shard of [...shards].sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const shard of shards) {
     gpu.files.set(shard.name, shard);
     const header = new Uint8Array(await shard.read(0, Math.min(shard.size, HEADER_CAP)));
     const name = enc.encode(shard.name);
@@ -51,7 +54,27 @@ export async function load(shards, log) {
     ex.free(hp, header.length);
     if (!ok) throw new Error('addShard failed for ' + shard.name);
   }
+  return { ex, gpu };
+}
+
+export async function load(shards, log) {
+  const { gpu } = await open([...shards].sort((a, b) => a.name.localeCompare(b.name)), log);
+  gpu.setToken((id) => {
+    const p = ex.tokenBytes(id);
+    const text = decoder.decode(new Uint8Array(ex.memory.buffer, p, ex.tokenLen(id)), { stream: true });
+    if (text) onDelta(text);
+  });
+  if (!ex.initGpu()) throw new Error('initGpu failed');
   if (!(await WebAssembly.promising(ex.loadModel)())) throw new Error('loadModel failed');
+}
+
+export function encode(text, special = false) {
+  const bytes = enc.encode(text);
+  const p = toWasm(bytes);
+  const n = ex.encodeText(p, bytes.length, special);
+  ex.free(p, bytes.length);
+  if (!n && bytes.length) throw new Error('Could not tokenize message');
+  return new Uint32Array(ex.memory.buffer, ex.promptIds(), n).slice();
 }
 
 // Generates a reply to `prompt` (control tokens in it are read as such), greedy, up to `max` tokens. `onText` gets

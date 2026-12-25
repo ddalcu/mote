@@ -14,15 +14,22 @@ const TABLES = 9;
 const NONE = 0xffffffff;
 const CHUNK = 4096; // dispatches recorded into one command encoder
 
-export async function startGpu(log, { kernelsUrl }) {
+export async function startGpu(log, { kernelsUrl, tensor }) {
   if (!navigator.gpu) throw new Error('WebGPU is off in this browser');
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error('no WebGPU adapter');
-  // The KV cache and the attention's keys are f16 (kernels/webgpu): every kernel is compiled with `enable f16`.
-  if (!adapter.features.has('shader-f16')) throw new Error('this WebGPU adapter has no shader-f16');
+  // LFM uses its own f32 kernels. A whole 32-thread workgroup can
+  // reduce with subgroup operations only when it fits in one subgroup.
+  const features = [];
+  if (tensor) {
+    if (adapter.features.has('subgroups') && adapter.info?.subgroupMinSize >= 32) features.push('subgroups');
+  } else {
+    if (!adapter.features.has('shader-f16')) throw new Error('this WebGPU adapter has no shader-f16');
+    features.push('shader-f16');
+  }
   const limits = adapter.limits;
   const device = await adapter.requestDevice({
-    requiredFeatures: ['shader-f16'],
+    requiredFeatures: features,
     requiredLimits: {
       maxBufferSize: limits.maxBufferSize,
       maxStorageBufferBindingSize: limits.maxStorageBufferBindingSize,
@@ -114,6 +121,9 @@ export async function startGpu(log, { kernelsUrl }) {
   // The readable files by name: { size, read(at, len) -> ArrayBuffer }.
   const files = new Map();
 
+  // LFM drives the GPU and reads files from JS. Its synchronous wasm
+  // exports never call these async imports, so it doesn't need JSPI.
+  const suspend = fn => tensor ? fn : new WebAssembly.Suspending(fn);
   const imports = {
     gpu: {
       createBuffer(size) {
@@ -144,7 +154,7 @@ export async function startGpu(log, { kernelsUrl }) {
       },
       // The module for kernel `name` under the macros "NAME=value;..." (each a u32 const of the shader), as a 1-based
       // handle, or 0 when the shader compiler rejects it (the reason is logged).
-      createModule: new WebAssembly.Suspending(async (name, nlen, macros, mlen) => {
+      createModule: suspend(async (name, nlen, macros, mlen) => {
         const kernel = text(name, nlen);
         const key = kernel + '|' + text(macros, mlen);
         if (moduleByKey.has(key)) return moduleByKey.get(key);
@@ -167,10 +177,10 @@ export async function startGpu(log, { kernelsUrl }) {
         return limits.maxComputeInvocationsPerWorkgroup;
       },
       submit,
-      waitIdle: new WebAssembly.Suspending(async () => {
+      waitIdle: suspend(async () => {
         await device.queue.onSubmittedWorkDone();
       }),
-      readBack: new WebAssembly.Suspending(async (b, at, dst, len) => {
+      readBack: suspend(async (b, at, dst, len) => {
         const staging = device.createBuffer({ size: len, usage: U.COPY_DST | U.MAP_READ });
         const encoder = device.createCommandEncoder();
         encoder.copyBufferToBuffer(buffers[b], at, staging, 0, len);
@@ -181,12 +191,15 @@ export async function startGpu(log, { kernelsUrl }) {
       }),
     },
     page: {
+      tensor(name, len, ...fields) {
+        tensor(text(name, len), ...fields.map(x => x >>> 0));
+      },
       // Sizes and offsets are f64: a shard can be past 4 GiB.
       fileSize(name, len) {
         const f = files.get(text(name, len));
         return f ? f.size : -1;
       },
-      readFile: new WebAssembly.Suspending(async (name, nlen, at, dst, len) => {
+      readFile: suspend(async (name, nlen, at, dst, len) => {
         const f = files.get(text(name, nlen));
         if (!f) throw new Error('no file ' + text(name, nlen));
         bytes(dst, len).set(new Uint8Array(await f.read(at, len)));
@@ -205,6 +218,7 @@ export async function startGpu(log, { kernelsUrl }) {
   };
 
   return {
+    device,
     imports,
     files,
     setMemory(m) {

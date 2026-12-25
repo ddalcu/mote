@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Voice chat · Mote</title>
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme:light; --paper:#f9faf7; --ink:#172d27; --muted:#60716a; --line:#dde4de; --green:#07664e; --mint:#dff2e8 }
+* { box-sizing:border-box }
+[hidden] { display:none!important }
+body { margin:0; height:100dvh; display:flex; flex-direction:column; background:var(--paper); color:var(--ink); font:16px/1.55 system-ui,sans-serif }
+header,nav,form,button,.brand,.meta,#controls { display:flex; align-items:center }
+header { padding:20px clamp(16px,4vw,60px); justify-content:space-between; gap:12px }
+.brand { gap:10px; font-size:21px; font-weight:650; letter-spacing:-.8px }
+.brand svg { width:32px; height:32px }
+.brand small { font-size:14px; font-weight:500; letter-spacing:-.2px; border-left:1px solid #ced8d2; padding-left:14px; margin-left:4px; color:var(--muted) }
+nav { gap:24px }
+.meta { gap:8px; font-size:13px; color:var(--muted) }
+.meta::before { content:''; height:7px; width:7px; border-radius:50%; background:#a4afa9 }
+.meta.ready::before { background:#0c956b; box-shadow:0 0 0 4px #dff2e8 }
+button { justify-content:center; gap:6px; color:inherit; cursor:pointer; font:inherit; font-weight:550; font-size:14px; border:0; padding:0; background:none; transition:background .16s, transform .16s }
+button:hover:enabled { color:var(--green) }
+button:focus-visible, textarea:focus-visible { outline:2px solid #1b9472; outline-offset:3px }
+button:disabled { opacity:.36; cursor:default }
+button:active:enabled { transform:scale(.96) }
+button svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+#new,#select { border:1px solid var(--line); border-radius:24px; padding:8px 15px; background:#fff }
+main { flex:1; overflow:auto; min-height:0; display:flex; flex-direction:column; scrollbar-width:thin }
+#intro { margin:auto; padding:12px 16px 32px; text-align:center }
+#wave { display:block; width:min(390px,90vw); height:auto; margin:auto }
+h1 { font-weight:540; font-size:clamp(34px,5vw,50px); line-height:1.2; letter-spacing:-.055em; margin:6px 0 12px }
+p { margin:0; color:var(--muted) }
+#intro p { max-width:430px; margin-inline:auto; text-wrap:balance }
+#privacy { display:inline-flex; align-items:center; gap:6px; font-size:14px; font-weight:600; border-radius:20px; padding:4px 12px; background:var(--mint); color:var(--green); margin:4px 0 10px }
+#privacy svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round }
+#hint:not(:empty) { margin-top:16px }
+#download,#select { margin:16px auto 0 }
+#download { border-radius:24px; padding:11px 20px; color:white; background:var(--green) }
+#download:hover { background:#074d3d }
+#messages,footer { width:min(740px,100%); margin:0 auto; padding:0 20px }
+#messages { display:flex; flex-direction:column; gap:32px; padding-top:30px; padding-bottom:26px }
+#messages:empty { display:none }
+article { max-width:90%; overflow-wrap:anywhere; white-space:pre-wrap; font-size:17px }
+article.user { align-self:flex-end; background:#e9eee9; padding:12px 18px; border-radius:22px 22px 5px 22px }
+article b { display:block; color:var(--green); font-size:13px; margin-bottom:6px }
+article small { display:block; color:var(--muted); font-size:13px; font-style:italic }
+article button { font-size:13px; color:var(--muted); padding:8px 0 0 }
+article.user button { font-size:15px; color:var(--ink); padding:2px 0 }
+footer { padding-bottom:max(22px,env(safe-area-inset-bottom)) }
+#controls { min-height:48px; justify-content:center; gap:14px; color:var(--muted); font-size:14px; text-align:center }
+#status.error { color:#ac3932 }
+#stop { flex:none; color:#ae3732 }
+#levels { flex:1; width:0; min-width:0; height:46px; margin:0 8px 0 12px }
+form { padding:10px; gap:8px; border-radius:32px; border:1px solid var(--line); background:white; box-shadow:0 5px 25px #183a2a09,0 2px 5px #183a2a05 }
+textarea { flex:1; min-width:0; padding:11px 7px 11px 12px; color:inherit; font:inherit; border:0; background:transparent; resize:none; max-height:140px; line-height:24px; field-sizing:content }
+textarea:focus-visible { outline:0 }
+form:focus-within { border-color:#8fb8a7 }
+#mic,#send { width:48px; height:48px; flex:none; border-radius:50%; background:var(--green); color:white }
+#mic:hover:enabled,#send:hover:enabled { background:#074d3d; color:white }
+#mic.recording,#mic.recording:hover:enabled { background:#c13d36; box-shadow:0 0 0 5px #fce6e4 }
+#mic svg { width:24px; height:24px }
+#send { background:var(--ink) }
+footer p { text-align:center; font-size:12px; margin-top:13px }
+@media(max-width:600px) { header { padding:16px } nav { gap:10px } .meta { display:none } .brand { gap:6px } .brand small { padding-left:9px; margin-left:3px; font-size:12px } #new { font-size:12px; padding:7px 10px } #messages,footer { padding-inline:14px } }
+@media(max-height:590px) { #wave { width:180px } #intro { padding:0 10px } footer p { display:none } }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="10" fill="#172d27"/><path d="M7 14v4m4.5-8v12M16 7v18m4.5-14v10m4.5-7v4" stroke="#acf2c6" stroke-width="2.6" stroke-linecap="round"/></svg>Mote<small>LFM3-Audio-2B</small></div>
+  <nav><span class="meta" id="device">WebGPU</span><button id="new" disabled><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>New chat</button></nav>
+</header>
+<main>
+  <section id="intro">
+    <canvas id="wave" width="800" height="348" aria-hidden="true"></canvas>
+    <h1>Talk to LFM</h1>
+    <div id="privacy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3.5 5.5V11c0 5 4 9 8.5 11 4.5-2 8.5-6 8.5-11V5.5Z"/><path d="m8 12 3 3 5-6"/></svg>100% local</div>
+    <p>The AI runs on your device. Your voice and messages never leave this browser.</p>
+    <p id="hint"></p>
+    <input type="file" id="files" accept=".gguf" multiple hidden>
+    <button id="download" hidden>Download from Hugging Face · 1.23 GB</button>
+    <button id="select" hidden>Choose both GGUF files</button>
+  </section>
+  <section id="messages" role="log" aria-label="Conversation"></section>
+</main>
+<footer>
+  <div id="controls"><span id="status" role="status">Starting WebGPU…</span><button id="stop" type="button" hidden>Stop</button></div>
+  <form>
+    <textarea rows="1" id="input" maxlength="2000" aria-label="Message" placeholder="Type a message" disabled></textarea>
+    <canvas id="levels" role="img" aria-label="Live microphone levels" hidden></canvas>
+    <button id="send" type="submit" aria-label="Send message" hidden><svg viewBox="0 0 24 24"><path d="M12 20V4M5 11l7-7 7 7"/></svg></button>
+    <button id="mic" type="button" aria-label="Start voice call" disabled><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v3"/></svg></button>
+  </form>
+  <p id="help">Tap the mic once for a hands-free conversation.</p>
+</footer>
+<script type="module" src="./voice.js"></script>
+</body>
+</html>

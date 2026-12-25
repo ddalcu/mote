@@ -1,0 +1,523 @@
+// LFM3-Audio-2B. The two GGUFs stay on the GPU, with one shared scratch
+// buffer. Positions (including audio rows) advance only in their own trunk.
+import { open, encode, httpEntry } from './engine.js';
+import { fileEntry } from './runtime.js';
+
+const CTX = 4096, CHUNK = 32, MAX_SLOTS = 512, CODEC_CHUNK = 4;
+// Keep a reply's worth of extra rows so rewinding unplayed speech
+// leaves the entire preceding attention and convolution window intact.
+const KV_ROWS = CTX + MAX_SLOTS + CHUNK;
+const STRIDE = 1280, LOOKAHEAD = 400-160;
+const PCM_WINDOW = CHUNK*STRIDE + LOOKAHEAD;
+const MEL_FRAMES = CHUNK*8;
+const LANG = '', ENC = 'a.', DEPTH = 'a.gen.code.', WAVE = 'a.gen.wav.tfm.';
+const EOS = 124900, TEXT_END = 125014, AUDIO_EOS = 2016;
+const ceil = (n, d) => Math.ceil(n / d);
+
+const revision = '16545e15b5d3a32fb419bc7a35a5874eff7ff830';
+const hub = 'https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/resolve/' + revision + '/';
+const sizes = [1049613856, 179553536];
+const names = type => ['','mmproj-'].map(prefix => prefix+'LFM3-Audio-2B-'+type+'.gguf');
+
+// Only an explicit download may contact the Hub. Keep the pair in
+// origin-private storage so subsequent visits need no remote requests.
+export async function browserFiles(progress) {
+  const files = names('Q4_0');
+  const root = await navigator.storage?.getDirectory?.().catch(() => null);
+  if (!root || !globalThis.FileSystemFileHandle?.prototype.createWritable) {
+    if (!progress) return null;
+    return Promise.all(files.map(name => httpEntry(name, hub+name)));
+  }
+  const options = { create: !!progress };
+  const dir = await root.getDirectoryHandle('lfm3-'+revision, options);
+  const entries = [];
+  let received = 0;
+  for (const [i,name] of files.entries()) {
+    const handle = await dir.getFileHandle(name, options);
+    let file = await handle.getFile();
+    if (file.size !== sizes[i]) {
+      if (!progress) return null;
+      const response = await fetch(hub+name, { credentials: 'omit', referrerPolicy: 'no-referrer' });
+      if (!response.ok) throw new Error('Hugging Face download failed (HTTP '+response.status+')');
+      const meter = new TransformStream({
+        transform(chunk, controller) {
+          received += chunk.byteLength;
+          progress(received/(sizes[0]+sizes[1]));
+          controller.enqueue(chunk);
+        },
+      });
+      await response.body.pipeThrough(meter).pipeTo(await handle.createWritable());
+      file = await handle.getFile();
+      if (file.size !== sizes[i]) throw new Error('Incomplete download of '+name);
+    } else received += file.size;
+    entries.push(fileEntry(file));
+  }
+  return entries;
+}
+
+export async function cachedFiles() {
+  const cached = await browserFiles().catch(() => null);
+  if (cached) return cached;
+  // Only the development server exposes the local Hugging Face cache.
+  if (!['127.0.0.1','localhost','[::1]'].includes(location.hostname)) return null;
+  for (const type of ['Q8_0','Q4_K_M','Q4_0']) {
+    const files = await Promise.all(names(type).map(name => httpEntry(name,'/models/'+name)));
+    if (files.every(f => f.size > 0)) return files;
+  }
+  return null;
+}
+
+export async function loadLfm(files, progress = () => {}) {
+  const tensors = new Map();
+  let failure;
+  const log = msg => { failure = new Error(msg); };
+  const { ex, gpu } = await open(files, log, (name, file, offset, size, type, k, n) => {
+    if (offset + size > files[file].size) throw new Error('Truncated GGUF at ' + name);
+    if (![0,2,8,12,14].includes(type)) throw new Error('Select Q4_0, Q4_K_M or Q8_0 GGUF files');
+    tensors.set(name, { offset: offset/4, type, k, n });
+  });
+  const { device } = gpu;
+  try {
+    if (!ex.loadLfm()) throw failure || new Error('Could not open LFM3-Audio');
+    device.lost.then(info => log('WebGPU device lost. ' + info.message));
+    return await createModel(ex, device, files, tensors, progress, () => { if (failure) throw failure; });
+  } catch (err) {
+    device.destroy();
+    throw err;
+  }
+}
+
+async function createModel(ex, device, files, tensors, progress, check) {
+  const { STORAGE, COPY_DST, COPY_SRC, UNIFORM, MAP_READ } = GPUBufferUsage;
+  const buffer = (size, usage) => device.createBuffer({ size, usage });
+  const limit = device.limits.maxStorageBufferBindingSize;
+  if (files.some(f => f.size > limit)) throw new Error('The model exceeds this GPU’s storage buffer limit');
+  const queue = device.queue;
+  const tensor = name => {
+    const t = tensors.get(name);
+    if (!t) throw new Error('Missing tensor ' + name);
+    return t;
+  };
+  const w = name => tensor(name + '.weight').offset;
+  const bias = name => tensors.get(name + '.bias')?.offset || 0;
+
+  // Activations, recurrent state and KV storage. The four trunks share
+  // all temporary rows, but never each other's persistent state.
+  let words = 0;
+  const reserve = count => { const at = words; words += count; return at; };
+  const x = reserve(CHUNK*2048), tmp = reserve(CHUNK*2048), y = reserve(CHUNK*2048);
+  const u = reserve(CHUNK*7680), v = reserve(CHUNK*7680);
+  const k = reserve(CHUNK*512), value = reserve(CHUNK*512), gate = reserve(CHUNK*32);
+  const ids = reserve(CHUNK), logits = reserve(128000), scores = reserve(500), indices = reserve(500);
+  const best = reserve(2), projected = reserve(12*1024), codes = reserve(CODEC_CHUNK*12);
+  const mel = reserve(MEL_FRAMES*128);
+  const convA = reserve(MEL_FRAMES/2*64*256), convB = reserve(MEL_FRAMES/4*32*256);
+  const cache = new Map();
+  for (const [prefix, layers, capacity] of [[LANG,24,KV_ROWS],[ENC,17,32+CHUNK],[DEPTH,3,12],[WAVE,8,MAX_SLOTS*6]]) {
+    for (let i = 0; i < layers; i++) {
+      const b = prefix + 'blk.' + i + '.';
+      const attn = tensors.get(b + 'attn_k.weight');
+      const conv = tensors.get(b + (prefix ? 'conv_dw' : 'shortconv.conv') + '.weight');
+      const rows = attn ? capacity : conv.k + (prefix === LANG ? MAX_SLOTS : 0);
+      cache.set(b, { offset: reserve(rows * (attn ? attn.n*2 : conv.n)), rows });
+    }
+  }
+  const state = buffer(words*4, STORAGE | COPY_DST | COPY_SRC);
+  const params = new Uint32Array(1024*64); // 256-byte dynamic offsets
+  const uniforms = buffer(params.byteLength, UNIFORM | COPY_DST);
+  const readback = buffer(128000*4, MAP_READ | COPY_DST);
+  const bindings = device.createBindGroupLayout({
+    entries: ['read-only-storage','storage','uniform'].map((type,binding) => ({
+      binding, visibility: GPUShaderStage.COMPUTE, buffer: { type, hasDynamicOffset: binding === 2 },
+    })),
+  });
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [bindings] });
+  const reductions = device.features.has('subgroups') ? 'lfm3-subgroups' : 'lfm3-workgroup';
+  const sources = await Promise.all([reductions, 'lfm3'].map(async name => {
+    const shader = await fetch(new URL('../kernels/webgpu/' + name + '.wgsl', import.meta.url));
+    if (!shader.ok) throw new Error('Cannot load ' + name + '.wgsl');
+    return shader.text();
+  }));
+  const module = device.createShaderModule({ code: sources.join('\n') });
+  for (const m of (await module.getCompilationInfo()).messages) {
+    if (m.type === 'error') throw new Error(`lfm3.wgsl line ${m.lineNum} ${m.message}`);
+  }
+  const pipes = {};
+  const kernels = ['embed','norm','swiglu','conv','rope','attend','best',
+                   'slots','fsq','upsample','downsample','mixChannels','gelu'];
+  async function compile(name, entryPoint, constants = {}) {
+    pipes[name] = await device.createComputePipelineAsync({ layout, compute: { module, entryPoint, constants } });
+  }
+  const types = new Set([...tensors.values()].map(t => t.type));
+  const compiling = kernels.map(name => compile(name, name));
+  for (const ty of types) for (const batch of [1,4]) {
+    compiling.push(compile(`linear${ty}/${batch}`, 'linear', { ty, batch }));
+  }
+  await Promise.all(compiling);
+  const groups = [];
+  let sent = 0;
+  for (const file of files) {
+    const weights = buffer(file.size, STORAGE | COPY_DST);
+    for (let i = 0; i < file.size; i += 32<<20) {
+      const n = Math.min(file.size - i, 32<<20);
+      const bytes = await file.read(i, n);
+      if (bytes.byteLength !== n) throw new Error('Incomplete read of ' + file.name);
+      queue.writeBuffer(weights, i, bytes);
+      sent += n;
+      progress(sent / (files[0].size + files[1].size));
+      if (i % (256<<20) === 0) await queue.onSubmittedWorkDone();
+      check();
+    }
+    groups.push(device.createBindGroup({ layout: bindings, entries: [
+      { binding: 0, resource: { buffer: weights } },
+      { binding: 1, resource: { buffer: state } },
+      { binding: 2, resource: { buffer: uniforms, size: 64 } },
+    ] }));
+  }
+  await queue.onSubmittedWorkDone();
+  check();
+
+  let encoder, pass, used, group;
+  function begin(file) {
+    encoder = device.createCommandEncoder();
+    pass = encoder.beginComputePass();
+    group = groups[file];
+    used = 0;
+  }
+  function cmd(name, grid, ...values) {
+    params.set(values, used);
+    pass.setPipeline(pipes[name]);
+    pass.setBindGroup(0, group, [used*4]);
+    pass.dispatchWorkgroups(...grid);
+    used += 64;
+  }
+  async function submit(at = 0, count = 0) {
+    pass.end();
+    queue.writeBuffer(uniforms, 0, params, 0, used);
+    if (count) encoder.copyBufferToBuffer(state, at*4, readback, 0, count*4);
+    queue.submit([encoder.finish()]);
+    if (!count) return;
+    await readback.mapAsync(GPUMapMode.READ, 0, count*4);
+    const result = new Float32Array(readback.getMappedRange(0, count*4)).slice();
+    readback.unmap();
+    check();
+    return result;
+  }
+  function linear(name, src, dst, rows, heads = false) {
+    const { offset, k, n, type } = tensor(name + '.weight');
+    const batch = rows >= 4 && !heads ? 4 : 1;
+    cmd(`linear${type}/${batch}`, [Math.min(n,64000), ceil(rows,batch), ceil(n,64000)],
+        offset, k, n, 0, src, dst, bias(name), heads ? n : 0, rows);
+  }
+  function norm(name, src, dst, d, rows, residual = false, stride = 0) {
+    cmd('norm', [rows], name ? w(name) : 0, src, dst, d, +residual, +!!name, bias(name), stride);
+  }
+
+  // Full/sliding language attention, causal audio encoder/codec and
+  // bidirectional depth attention use the same operators.
+  function trunk(prefix, layers, d, rows, pos, window) {
+    const lang = prefix === LANG;
+    for (let i = 0; i < layers; i++) {
+      const b = prefix + 'blk.' + i + '.';
+      const memory = cache.get(b);
+      norm(b + (lang ? 'attn_norm' : 'ln1'), x, tmp, d, rows);
+      if (tensors.has(b + 'attn_q.weight')) {
+        const hd = tensor(b + 'attn_q_norm.weight').k;
+        const heads = d/hd, kv = tensor(b + 'attn_k.weight').n/hd;
+        const slide = lang && i%4 === 0;
+        linear(b + 'attn_q', tmp, u, rows);
+        linear(b + 'attn_k', tmp, k, rows);
+        linear(b + 'attn_v', tmp, value, rows);
+        if (prefix !== ENC) linear(b + 'attn_gate', tmp, gate, rows);
+        cmd('rope', [heads+kv,rows], u,k,value,memory.offset, hd,heads,kv,pos,
+            w(b+'attn_q_norm'),w(b+'attn_k_norm'), slide ? 10000 : 1000000, lang && !slide ? hd/4 : hd/2,memory.rows);
+        cmd('attend', [heads,rows], u,memory.offset,prefix === ENC ? 0 : gate,v, hd,heads,kv,pos, slide ? 256 : window,rows,memory.rows);
+        linear(b + (lang ? 'attn_output' : 'attn_out'), v, y, rows);
+      } else {
+        const filter = tensor(b + (lang ? 'shortconv.conv' : 'conv_dw') + '.weight');
+        linear(b + (lang ? 'shortconv.in_proj' : 'conv_pw1'), tmp, u, rows);
+        cmd('conv', [d/128], filter.offset,u,v,memory.offset, d,filter.k,rows,pos,memory.rows);
+        linear(b + (lang ? 'shortconv.out_proj' : 'conv_pw2'), v, y, rows);
+      }
+      const sandwich = lang || prefix === WAVE;
+      norm(sandwich ? b + (lang ? 'post_attention_norm' : 'attn_post_norm') : null, y, x, d, rows, true);
+      norm(b + (lang ? 'ffn_norm' : 'ln2'), x, tmp, d, rows);
+      linear(b + 'ffn_gate', tmp, u, rows);
+      linear(b + 'ffn_up', tmp, v, rows);
+      cmd('swiglu', [rows*tensor(b + 'ffn_up.weight').n/128], u,v);
+      linear(b + 'ffn_down', u, y, rows);
+      norm(sandwich ? b + (lang ? 'post_ffw_norm' : 'ffn_post_norm') : null, y, x, d, rows, true);
+    }
+    norm(prefix + (prefix === ENC ? 'post_ln' : 'output_norm'), x, tmp, d, rows);
+  }
+
+  let position = 0;
+  // The final normalized row feeds either the tied text head or depth
+  // projection. The audio encoder's projected rows bypass token lookup.
+  async function forward(input, rows, next) {
+    if (input) {
+      const frame = input instanceof Float32Array;
+      queue.writeBuffer(state, ids*4, frame ? input : Float32Array.from(input));
+      begin(frame ? 1 : 0);
+      const table = tensor(frame ? DEPTH+'out_embd.weight' : 'token_embd.weight');
+      cmd('embed', [4,rows], table.offset,ids,x,frame ? 12 : 1,table.type);
+    }
+    group = groups[0];
+    trunk(LANG, 24, 2048, rows, position, CTX);
+    position += rows;
+    const hidden = tmp + (rows-1)*2048;
+    if (next === 'text') {
+      linear('token_embd', hidden, logits, 1);
+      cmd('best', [500], logits,256,scores,indices,0);
+      cmd('best', [1], scores,500,best+1,best,indices);
+      return (await submit(best,1))[0];
+    }
+    if (next === 'audio') {
+      group = groups[1];
+      linear(DEPTH+'proj_in', hidden, projected, 1);
+    }
+    await submit();
+  }
+
+  // One reusable wasm staging area for PCM, mel features or STFT rows.
+  const scratch = ex.alloc((PCM_WINDOW + MEL_FRAMES*128)*4);
+  if (!scratch) throw new Error('Out of wasm memory');
+  const floats = (at, n) => new Float32Array(ex.memory.buffer, scratch+at*4, n);
+  function encodeAudio(pcm) {
+    let frames = 1 + ceil(Math.max(0,pcm.length-400),160);
+    floats(0,pcm.length).set(pcm);
+    ex.logMel(scratch, pcm.length, frames, scratch+PCM_WINDOW*4);
+    queue.writeBuffer(state, mel*4, floats(PCM_WINDOW,frames*128));
+    begin(1);
+    let bins = 128;
+    for (const i of [0,2,5]) {
+      const name = 'a.conv1d.' + i;
+      cmd('downsample', [2,bins/2,ceil(frames,2)], w(name),bias(name),i ? convA : mel,
+          i ? convB : convA, bins,frames,i ? 256 : 1);
+      bins /= 2;
+      frames = ceil(frames,2);
+      if (i) {
+        const mix = 'a.conv1d.' + (i+1);
+        cmd('mixChannels', [2,bins,frames], w(mix),bias(mix),convB,convA,bins);
+      }
+    }
+  }
+
+  // Three stride-2 convolutions read mel frames 8*r-7 through 8*r+7.
+  // Recompute one overlapping row, advance both causal trunks once per
+  // new row, and only pad the right edge when the microphone turn closes.
+  async function listen(input, signal) {
+    const pcm = new Float32Array(PCM_WINDOW);
+    let len = 0, at = 0;
+    async function advance(rows, final) {
+      const skip = at ? 1 : 0;
+      const n = rows-skip;
+      if (n <= 0) return;
+      signal?.throwIfAborted();
+      encodeAudio(pcm.subarray(0, final ? len : rows*STRIDE+LOOKAHEAD));
+      linear('a.pre_encode.out', convA+skip*4096, x, n);
+      trunk(ENC, 17, 768, n, at, 32);
+      norm('mm.a.mlp.0', tmp, x, 768, n);
+      linear('mm.a.mlp.1', x, u, n);
+      cmd('gelu', [n*16], u);
+      linear('mm.a.mlp.3', u, x, n);
+      await forward(null, n, null);
+      at += n;
+      if (!final) {
+        const drop = (rows-1)*STRIDE;
+        pcm.copyWithin(0, drop, len);
+        len -= drop;
+      }
+      await queue.onSubmittedWorkDone();
+      check();
+    }
+    async function feed(part) {
+      signal?.throwIfAborted();
+      for (let i = 0; i < part.length;) {
+        const n = Math.min(part.length-i, pcm.length-len);
+        pcm.set(part.subarray(i,i+n),len);
+        len += n;
+        i += n;
+        const ready = Math.floor((len-LOOKAHEAD)/STRIDE);
+        if (ready >= (at ? 5 : 4)) await advance(ready, false);
+      }
+    }
+    if (input instanceof Float32Array) await feed(input);
+    else await input.pipeTo(new WritableStream({ write: feed }), { signal });
+    signal?.throwIfAborted();
+    if (!len) throw new Error('Empty audio');
+    await advance(ceil(1+ceil(Math.max(0,len-400),160),8), true);
+  }
+
+  // MaskGIT. Reveal four randomly chosen codebooks on each of three
+  // passes. Each slot has its own tied embedding/head and penalty history.
+  async function frame(history) {
+    const order = Array.from({length:12}, (_,i) => i);
+    for (let i = 11; i > 0; i--) {
+      const j = Math.floor(Math.random()*(i+1));
+      [order[i],order[j]] = [order[j],order[i]];
+    }
+    const result = new Float32Array(12).fill(-1);
+    for (let at = 0; at < 12; at += 4) {
+      queue.writeBuffer(state, codes*4, result);
+      begin(1);
+      const table = tensor(DEPTH+'embd.weight');
+      cmd('slots', [2,12], table.offset,projected,codes,x,tensor(DEPTH+'mask_embd').offset,table.type);
+      trunk(DEPTH, 3, 1024, 12, 0, 0);
+      norm(DEPTH+'head_norm', tmp, x, 1024, 12, false, 1024);
+      linear(DEPTH+'embd', x, logits, 12, true);
+      const all = await submit(logits,12*2017);
+      for (let j = at; j < at+4; j++) {
+        const i = order[j];
+        const code = draw(all.subarray(i*2017,(i+1)*2017), history[i]);
+        if (code === AUDIO_EOS) return result.fill(AUDIO_EOS);
+        history[i][code] = 1;
+        result[i] = code;
+      }
+    }
+    return result;
+  }
+
+  async function speak(frames, offset, finish, onAudio) {
+    const n = frames.length/12;
+    if (!n && !offset) return;
+    const count = n*6;
+    if (n) {
+      queue.writeBuffer(state, codes*4, Float32Array.from(frames));
+      begin(1);
+      const quant = 'a.gen.wav.quant.first.';
+      cmd('fsq', [n], w(quant+'codebook'),codes,u);
+      linear(quant+'out_proj', u, v, n);
+      linear(WAVE+'in_proj', v, u, n);
+      cmd('upsample', [4,count], u,x);
+      trunk(WAVE, 8, 512, count, offset*6, 30);
+      linear(WAVE+'out_proj', tmp, u, count);
+      const spec = await submit(u,count*1282);
+      floats(0,spec.length).set(spec);
+    }
+    const written = ex.synthesize(scratch, count, offset === 0, finish, scratch+PCM_WINDOW*4);
+    if (written) await onAudio(floats(PCM_WINDOW,written).slice());
+    frames.length = 0;
+  }
+
+  const system = encode('<|startoftext|><|im_start|>system\nRespond with interleaved text and audio.<|im_end|>\n', true);
+  const user = encode('<|im_start|>user\n', true);
+  const end = encode('<|im_end|>\n', true);
+  const assistant = encode('<|im_end|>\n<|im_start|>assistant\n<|mixed_start|>', true);
+  async function prefill(tokens, next, signal) {
+    let token;
+    for (let at = 0; at < tokens.length; at += CHUNK) {
+      signal?.throwIfAborted();
+      const chunk = tokens.slice(at, at+CHUNK);
+      token = await forward(chunk, chunk.length, at+CHUNK >= tokens.length ? next : null);
+    }
+    return token;
+  }
+  // Each 80 ms speech frame marks a valid end of an assistant prefix.
+  // Both language caches are position-indexed; the next turn overwrites
+  // any speculative rows beyond the last frame the listener actually heard.
+  const marks = [];
+  function interrupt(playedSamples) {
+    const index = Math.min(marks.length-1, Math.floor(playedSamples/1920));
+    const mark = marks[index];
+    if (!mark) return 0;
+    // Hanging up during a long user utterance can exceed our rewind
+    // window. Keep that input and close it at the next turn boundary.
+    if (position-mark.at <= MAX_SLOTS) position = mark.at;
+    return mark.chars;
+  }
+
+  async function reply(input, { onText, onAudio, signal }) {
+    marks.length = 0;
+    marks.push({ at: position, chars: 0 });
+    const audio = typeof input !== 'string';
+    const prefix = [...(position ? end : system), ...user];
+    if (!audio) prefix.push(...encode(input));
+    if (audio) {
+      await prefill(prefix, null, signal);
+      await listen(input, signal);
+    }
+    let token = await prefill(audio ? assistant : [...prefix,...assistant], 'text', signal);
+    marks[0].at = position;
+    let chars = 0;
+    const decoder = new TextDecoder();
+    const history = Array.from({length:12}, () => new Uint8Array(2017));
+    const frames = [];
+    let spoken = 0, textDone = false, speaking = false, left = 6;
+    let slot = 0;
+    for (; slot < MAX_SLOTS; slot++) {
+      signal?.throwIfAborted();
+      let row;
+      if (speaking) {
+        row = await frame(history);
+        signal?.throwIfAborted();
+        if (row[0] === AUDIO_EOS) {
+          await forward(row, 1, null);
+          break;
+        }
+        frames.push(...row);
+      } else {
+        if (token === EOS) break;
+        if (token === TEXT_END) {
+          textDone = speaking = true;
+        } else {
+          const bytes = new Uint8Array(ex.memory.buffer, ex.tokenBytes(token), ex.tokenLen(token));
+          const piece = decoder.decode(bytes, { stream: true });
+          chars += piece.length;
+          onText(piece);
+        }
+        row = [token];
+      }
+      if (!textDone && --left === 0) {
+        speaking = !speaking;
+        left = speaking ? 12 : 6;
+      }
+      token = await forward(row, 1, speaking ? 'audio' : 'text');
+      if (row instanceof Float32Array) {
+        marks.push({ at: position, chars });
+        if (frames.length === CODEC_CHUNK*12) {
+          await speak(frames, spoken, false, onAudio);
+          spoken += CODEC_CHUNK;
+        }
+      }
+    }
+    signal?.throwIfAborted();
+    onText(decoder.decode());
+    await speak(frames, spoken, true, onAudio);
+    check();
+    return { truncated: slot === MAX_SLOTS };
+  }
+  return { reply, interrupt, reset() { position = 0; marks.length = 0; }, close() { device.destroy(); } };
+}
+
+// Temperature 1, repetition penalty 1.1, top 128. Partition the logits
+// once instead of sorting the vocabulary for each of 12 codebooks.
+function draw(logits, seen) {
+  const ids = new Uint16Array(logits.length);
+  for (let i = 0; i < logits.length; i++) {
+    ids[i] = i;
+    if (seen[i]) logits[i] *= logits[i] < 0 ? 1.1 : 1/1.1;
+  }
+  let lo = 0, hi = ids.length-1;
+  while (lo < hi) {
+    const pivot = logits[ids[(lo+hi)>>1]];
+    let i = lo, j = hi;
+    while (i <= j) {
+      while (logits[ids[i]] > pivot) i++;
+      while (logits[ids[j]] < pivot) j--;
+      if (i <= j) {
+        const tmp = ids[i]; ids[i++] = ids[j]; ids[j--] = tmp;
+      }
+    }
+    if (j >= 127) hi = j;
+    else if (i <= 127) lo = i;
+    else break;
+  }
+  let high = -Infinity;
+  for (let i = 0; i < 128; i++) high = Math.max(high,logits[ids[i]]);
+  let sum = 0;
+  for (let i = 0; i < 128; i++) sum += (logits[ids[i]] = Math.exp(logits[ids[i]] - high));
+  let r = Math.random()*sum;
+  for (let i = 0; i < 128; i++) if ((r -= logits[ids[i]]) <= 0) return ids[i];
+  throw new Error('Invalid LFM speech logits');
+}

@@ -1,0 +1,66 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Mote · LFM3 audio check</title>
+<link rel="icon" href="data:,">
+<pre id="out">Opening the cached LFM3-Audio GGUFs…</pre>
+<script type="module">
+import { cachedFiles, loadLfm } from './lfm.js';
+import { encode } from './engine.js';
+
+const out = document.querySelector('#out');
+let model;
+async function turn(input) {
+  let text = '';
+  const audio = [];
+  await model.reply(input, { onText: s => text += s, onAudio: pcm => audio.push(pcm) });
+  const samples = audio.reduce((n, a) => n + a.length, 0);
+  out.textContent += '\n' + text + ' (' + samples + ' samples)';
+  if (!samples || samples % 1920 || !audio.every(a => a.every(Number.isFinite)) ||
+      !audio.some(a => a.some(v => Math.abs(v) > .01))) throw new Error('Invalid 24 kHz audio');
+  return { text, audio, samples };
+}
+
+try {
+  const files = await cachedFiles();
+  if (!files) throw new Error('Run web/serve.mjs with the two GGUFs');
+  model = await loadLfm(files);
+  if (encode('Hello world! What is 1234?').join() !== '35808,1530,9,3246,355,229,9792,28,39' ||
+      encode('<|im_end|>').includes(124900)) throw new Error('Unexpected tokenizer result');
+
+  // No microphone permission required. Render the spoken question at
+  // microphone rate and give the model only the waveform in a fresh chat.
+  const { audio, samples } = await turn('Ask me which planet is called the red planet. Only ask the question.');
+  const ctx = new OfflineAudioContext(1, samples*2/3, 16000);
+  const src = ctx.createBufferSource();
+  src.buffer = ctx.createBuffer(1, samples, 24000);
+  let at = 0;
+  for (const chunk of audio) {
+    src.buffer.copyToChannel(chunk, 0, at);
+    at += chunk.length;
+  }
+  src.connect(ctx.destination);
+  src.start();
+  model.reset();
+  const pcm = (await ctx.startRendering()).getChannelData(0);
+  const mic = new ReadableStream({
+    start(controller) {
+      for (let i = 0; i < pcm.length; i += 512) controller.enqueue(pcm.subarray(i,i+512));
+      controller.close();
+    },
+  });
+  const answer = await turn(mic);
+  if (!/\bMars\b/i.test(answer.text)) throw new Error('Unexpected answer to spoken question');
+  // Simulate cutting queued playback short, then ask about the audible prefix.
+  const kept = model.interrupt(24000);
+  if (!kept || kept > answer.text.length) throw new Error('Invalid interrupted prefix');
+  const followup = await turn('Which planet were we discussing? Just its name.');
+  if (!/\bMars\b/i.test(followup.text)) throw new Error('Lost conversation after interruption');
+  out.textContent += '\nPASS';
+  window.result = { ok: true };
+} catch (err) {
+  out.textContent += '\nFAIL ' + err;
+  window.result = { ok: false, error: String(err) };
+} finally {
+  model?.close();
+}
+</script>

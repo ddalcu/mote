@@ -41,7 +41,7 @@ if [ "$1" = release ] || [ "$1" = test ]; then MODE=ReleaseFast; fi
 FLAGS="-O $MODE -lc $LINK"
 if [ "$1" = wasm ]; then
     # The browser build (web/): the CPU reference and the WebGPU kernels. Its output is web/mote.wasm.
-    "$ZIG" build-exe src/wasm.zig -target wasm32-freestanding -fno-entry -rdynamic -O ReleaseSmall -femit-bin=web/mote.wasm
+    "$ZIG" build-exe src/wasm.zig -target wasm32-freestanding -fno-entry -rdynamic -O ReleaseFast -femit-bin=web/mote.wasm
     exit 0
 fi
 if [ "$1" = test ]; then

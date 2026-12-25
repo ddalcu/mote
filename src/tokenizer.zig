@@ -1,11 +1,12 @@
-//! The Qwen4 tokenizer as the release defines it (tokenization_qwen4.py): tiktoken BPE over the GGUF vocabulary,
-//! token id = merge rank, behind the `qwen4` pre-tokenizer split. Control tokens are recognized only where the
+//! Qwen4 and Liquid's byte-level BPE over the GGUF vocabulary. Both order merges by the resulting token id,
+//! with different pre-tokenizer splits. Control tokens are recognized only where the
 //! caller allows (`encode(.., allow_special)`), so message text can never inject one.
 const std = @import("std");
 const gguf = @import("gguf.zig");
 const uni = @import("unicode_tables.zig");
 
 pub const Tokenizer = struct {
+    liquid: bool = false,
     /// Every token's raw bytes (a control token's are its text).
     tokens: [][]const u8,
     /// Ordinary token bytes -> id, which is also its BPE rank.
@@ -17,12 +18,13 @@ pub const Tokenizer = struct {
     pub fn init(a: std.mem.Allocator, f: *const gguf.File) !Tokenizer {
         const model = f.getString("tokenizer.ggml.model") orelse return error.MissingTokenizer;
         const pre = f.getString("tokenizer.ggml.pre") orelse "";
-        if (!std.mem.eql(u8, model, "gpt2") or !std.mem.eql(u8, pre, "qwen4")) return error.UnsupportedTokenizer;
+        const liquid = std.mem.eql(u8, pre, "lfm2");
+        if (!std.mem.eql(u8, model, "gpt2") or !(liquid or std.mem.eql(u8, pre, "qwen4"))) return error.UnsupportedTokenizer;
         const toks = f.getArray("tokenizer.ggml.tokens") orelse return error.MissingTokenizer;
         const types = f.getArray("tokenizer.ggml.token_type") orelse return error.MissingTokenizer;
         if (types.len != toks.len) return error.MissingTokenizer;
 
-        var t = Tokenizer{ .tokens = try a.alloc([]const u8, toks.len) };
+        var t = Tokenizer{ .tokens = try a.alloc([]const u8, toks.len), .liquid = liquid };
         try t.ranks.ensureTotalCapacity(a, @intCast(toks.len));
         var it = toks.strings();
         var id: u32 = 0;
@@ -89,7 +91,7 @@ pub const Tokenizer = struct {
     fn encodeOrdinary(self: *const Tokenizer, gpa: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u32)) !void {
         var pos: usize = 0;
         while (pos < text.len) {
-            const end = pieceEnd(text, pos);
+            const end = pieceEnd(text, pos, self.liquid);
             try self.bpe(gpa, text[pos..end], out);
             pos = end;
         }
@@ -217,12 +219,19 @@ fn lower(cp: u21) u21 {
     return if (cp >= 'A' and cp <= 'Z') cp + 32 else if (cp == 0x17F) 's' else cp;
 }
 
-/// End of the pre-tokenizer piece starting at `pos`: the first alternative that matches of
+fn pieceChar(text: []const u8, pos: usize, liquid: bool) ?Char {
+    var c = charAt(text, pos) orelse return null;
+    // Liquid's regex treats combining marks as punctuation and groups up to three digits.
+    if (liquid) c.class.mark = false;
+    return c;
+}
+
+/// End of the pre-tokenizer piece starting at `pos`. Qwen4 matches the first alternative of
 ///   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N} | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
 ///   | \s*[\r\n]+ | \s+(?!\S) | \s+
-fn pieceEnd(text: []const u8, pos: usize) usize {
-    const cur = charAt(text, pos).?;
-    const next = charAt(text, pos + cur.len);
+fn pieceEnd(text: []const u8, pos: usize, liquid: bool) usize {
+    const cur = pieceChar(text, pos, liquid).?;
+    const next = pieceChar(text, pos + cur.len, liquid);
 
     if (cur.cp == '\'') if (next) |n1| {
         const c1 = lower(n1.cp);
@@ -244,11 +253,19 @@ fn pieceEnd(text: []const u8, pos: usize) usize {
     }
     if (run) |r| {
         var p = r;
-        while (charAt(text, p)) |c| : (p += c.len) if (!(c.class.letter or c.class.mark)) break;
+        while (pieceChar(text, p, liquid)) |c| : (p += c.len) if (!(c.class.letter or c.class.mark)) break;
         return p;
     }
 
-    if (cur.class.number) return pos + cur.len;
+    if (cur.class.number) {
+        var p = pos + cur.len;
+        if (liquid) for (0..2) |_| {
+            const c = charAt(text, p) orelse break;
+            if (!c.class.number) break;
+            p += c.len;
+        };
+        return p;
+    }
 
     // An optional space, a run of anything but spaces, letters, marks and numbers, then newlines.
     {
@@ -259,7 +276,7 @@ fn pieceEnd(text: []const u8, pos: usize) usize {
             c = next;
         }
         if (c) |first| if (@as(u4, @bitCast(first.class)) == 0) {
-            while (charAt(text, p)) |ch| : (p += ch.len) if (@as(u4, @bitCast(ch.class)) != 0) break;
+            while (pieceChar(text, p, liquid)) |ch| : (p += ch.len) if (@as(u4, @bitCast(ch.class)) != 0) break;
             while (charAt(text, p)) |ch| : (p += ch.len) if (!isNewline(ch.cp)) break;
             return p;
         };

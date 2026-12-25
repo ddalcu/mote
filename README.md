@@ -1,6 +1,6 @@
 # Mote
 
-A small inference engine for one model, [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), on Apple Silicon. It opens as a coding agent in your terminal, or serves an OpenAI-compatible API.
+A small inference engine for [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) on Apple Silicon. It opens as a coding agent in your terminal, or serves an OpenAI-compatible API. [Try LFM3 voice chat](https://ddalcu.github.io/mote/) in your browser.
 
 ![Mote terminal coding agent](docs/mote-tui.jpg)
 
@@ -26,6 +26,25 @@ Or from source: `./build.sh release && ./mote`.
 - To build from source, nothing more: `build.sh` downloads Zig 0.17.1 into `.zig-toolchain/` the first time
 
 Developed on an M5 Ultra and tested end to end on an M4 Max, a 16 GB M4 Mac mini, and a 32 GB M1 Pro (with dedicated M1/M2 kernel paths).
+
+## LFM3 voice chat
+
+[Open the live demo](https://ddalcu.github.io/mote/) in a recent Safari or Chromium browser with WebGPU. Each model file must fit in a single GPU storage buffer. To run the same page locally, build the WebAssembly module and start the loopback server.
+
+```sh
+./build.sh wasm -Doptimize=ReleaseFast
+node web/serve.mjs
+```
+
+On the live demo or [local page](http://127.0.0.1:8787/web/lfm.html), choose **Download from Hugging Face** if no model is cached. The [official Q4_0 model and audio projector](https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/tree/main) total 1.23 GB and are covered by the [LFM Open License](https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/blob/main/LICENSE). The browser stores the pair in private site storage where available. Clearing site data removes it. You can also select both files locally, including Q4_K_M (1.27 GB) or Q8_0 (2.15 GB).
+
+Tap the mic once and allow access. The mic stays open until you tap the red phone. The bars show live microphone levels. Speak to interrupt a reply, or use Stop reply to keep the call open. Outside a call you can type, replay audio or start a new chat.
+
+Mote feeds LFM speech in roughly 320 ms blocks while you talk. A pause of about 0.72 seconds ends the input and starts a streaming text and 24 kHz speech reply. LFM alternates between input and output. The browser keeps listening during playback, stops the audio when you speak and rolls the model back to the last played 80 ms speech frame. Text and speech are generated in groups, so the transcript can lead the audio. Headphones help if speaker echo triggers interruptions. The model uses a rolling 4,096-position window and allows up to 512 text tokens and speech frames combined per reply.
+
+For a static site, serve `web/` (including `mote.wasm`) and `kernels/webgpu/` over HTTPS. No model hosting is required. The browser contacts Hugging Face only when you choose to download. Microphone capture, inference and playback run in the tab.
+
+On loopback, the page also checks the development server for a local Hugging Face cache, preferring Q8_0. You can pass a directory containing the pair to `node web/serve.mjs`. The [speech check](http://127.0.0.1:8787/web/lfm-check.html) uses cached weights to check a spoken question and a follow-up after a simulated interruption without using the microphone.
 
 ## Models
 

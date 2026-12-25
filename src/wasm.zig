@@ -8,6 +8,9 @@ const gguf = @import("gguf.zig");
 const model = @import("model.zig");
 const tokenizer = @import("tokenizer.zig");
 const sample = @import("sample.zig");
+comptime {
+    _ = @import("lfm_audio.zig");
+}
 
 const gpa = std.heap.wasm_allocator;
 
@@ -214,6 +217,41 @@ var md: *model.Model = undefined;
 var tok: tokenizer.Tokenizer = undefined;
 var prompt_ids: std.ArrayList(u32) = .empty;
 
+// LFM's four networks have their own WebGPU dispatches. Give the page the same
+// tensor directory as the native reader, without copying weights through wasm.
+extern "page" fn tensor(name: [*]const u8, len: usize, shard: u32, offset: u32, size: u32, ty: u32, cols: u32, rows: u32) void;
+
+export fn loadLfm() bool {
+    openLfm() catch |e| {
+        fail("LFM3", e);
+        return false;
+    };
+    return true;
+}
+
+fn openLfm() !void {
+    if (headers.items.len != 2) return error.NeedModelAndProjector;
+    for (headers.items, 0..) |header, shard| {
+        var f = gguf.File{ .arena = std.heap.ArenaAllocator.init(gpa) };
+        defer f.deinit();
+        try f.parse(header, @intCast(shard));
+        if (shard == 0) {
+            if (!std.mem.eql(u8, f.getString("general.architecture") orelse "", "lfm3") or
+                f.getInt("lfm3.block_count") != 24 or f.getInt("lfm3.embedding_length") != 2048)
+                return error.ExpectedLfm3Audio2B;
+            tok = try tokenizer.Tokenizer.init(gpa, &f);
+            if (!tok.liquid or tok.tokens.len != 128000 or try tok.special("<|mixed_start|>") != 125015)
+                return error.UnsupportedTokenizer;
+        } else if (!std.mem.eql(u8, f.getString("clip.audio.projector_type") orelse "", "lfm3a") or
+            !std.mem.eql(u8, f.getString("clip.gen.audio.projector_type") orelse "", "lfm3a_gen"))
+            return error.ExpectedLfm3AudioProjector;
+        for (f.tensors.keys(), f.tensors.values()) |key, t| {
+            if (t.size == 0 or t.offset + t.size > std.math.maxInt(u32)) return error.BadTensor;
+            tensor(key.ptr, key.len, t.shard, @intCast(t.offset), @intCast(t.size), @backingInt(t.ty), @intCast(t.dims[0]), @intCast(t.dims[1]));
+        }
+    }
+}
+
 /// Adds shard `names.len` of the model: its file name and the bytes up to its tensor data (the page reads the header).
 export fn addShard(name_ptr: [*]const u8, name_len: usize, hdr: [*]const u8, hdr_len: usize) bool {
     const name = std.fmt.allocPrintSentinel(gpa, "{s}", .{name_ptr[0..name_len]}, 0) catch return false;
@@ -242,9 +280,17 @@ export fn loadModel() bool {
 
 /// Encodes `text` (control tokens included) as the prompt: its token count.
 export fn encodePrompt(text_ptr: [*]const u8, text_len: usize) usize {
+    return encodeText(text_ptr, text_len, true);
+}
+
+export fn encodeText(text_ptr: [*]const u8, text_len: usize, special: bool) usize {
     prompt_ids.clearRetainingCapacity();
-    tok.encode(gpa, text_ptr[0..text_len], true, &prompt_ids) catch return 0;
+    tok.encode(gpa, text_ptr[0..text_len], special, &prompt_ids) catch return 0;
     return prompt_ids.items.len;
+}
+
+export fn promptIds() [*]const u32 {
+    return prompt_ids.items.ptr;
 }
 
 /// The bytes of token `id`: the page decodes them as UTF-8 across tokens.
