@@ -1,9 +1,18 @@
 // Shared by the language, microphone, codebook and waveform networks.
-// The active GGUF is read-only. All offsets are in words.
+// Layer weights and history are paged together. Scratch spans all layers.
+// All offsets are in words, relative to the currently bound buffers.
 @group(0) @binding(0) var<storage,read> w: array<u32>;
 @group(0) @binding(1) var<storage,read_write> a: array<f32>;
 struct Params { x: vec4u, y: vec4u, z: vec4u, t: vec4u }
 @group(0) @binding(2) var<uniform> p: Params;
+@group(0) @binding(3) var<storage,read_write> history: array<f32>;
+@group(0) @binding(4) var<storage,read> tbl: array<u32>;
+
+// Word offsets in src/wasm.zig's packed codebooks.
+const IQ2XXS = 144u;
+const IQ1S = 1680u;
+const IQ2S = 3728u;
+const IQ3S = 5776u;
 
 fn weight(i: u32) -> f32 { return bitcast<f32>(w[i]); }
 fn four(i: u32) -> vec4f { return vec4f(a[i], a[i+1], a[i+2], a[i+3]); }
@@ -15,7 +24,55 @@ fn word(base: u32, h: u32) -> u32 {
     return (w[at] >> 16) | (w[at+1] << 16);
 }
 
+fn byteAt(i: u32) -> u32 { return (w[i/4] >> (8*(i%4))) & 255; }
+fn signedGrid(grid: u32, signs: u32) -> vec4f {
+    let v = vec4f(unpack4xU8(grid));
+    return select(v, -v, (vec4u(signs) & vec4u(1,2,4,8)) != vec4u(0));
+}
+
+// Four consecutive values in a 256-weight block. IQ1_S and IQ2_M
+// packs also use higher precision formats for selected layers.
+fn iqWeights(base: u32, j: u32, ty: u32) -> vec4f {
+    var bytes = 82u; // IQ2_S
+    if (ty == 16) { bytes = 66; }
+    if (ty == 19) { bytes = 50; }
+    if (ty == 21) { bytes = 110; }
+    let b = base*4 + (j/256)*bytes;
+    let d = unpack2x16float(w[b/4])[(b/2)%2];
+    let i = (j/32)%8;
+    let l = (j/8)%4;
+    let side = (j/4)%2;
+    if (ty == 19) { // IQ1_S
+        let h = b+34+2*i;
+        let qh = w[h/4] >> (8*(h%4));
+        let idx = byteAt(b+2+i*4+l) | (((qh >> (3*l)) & 7) << 8);
+        let q = (tbl[IQ1S+idx] >> (side*4)) & 0x0f0f0f0f;
+        let delta = select(-0.875,-1.125,(qh & 0x8000)!=0);
+        return (vec4f(unpack4xU8(q)) + delta) * (d*f32(1+2*((qh>>12)&7)));
+    }
+    if (ty == 16) { // IQ2_XXS
+        let aux = word(0,b/2+3+4*i);
+        let grid = tbl[IQ2XXS+byteAt(b+2+8*i+l)*2+side];
+        let signs = tbl[(aux >> (7*l)) & 127];
+        return signedGrid(grid,signs>>(4*side)) * (d*(0.5+f32(aux>>28))*0.25);
+    }
+    let high = byteAt(b+66+i);
+    if (ty == 21) { // IQ3_S
+        let part = l*2+side;
+        let idx = byteAt(b+2+8*i+part) | (((high >> part)&1)<<8);
+        let signs = byteAt(b+74+i*4+l);
+        let scale = (byteAt(b+106+i/2) >> ((i%2)*4)) & 15;
+        return signedGrid(tbl[IQ3S+idx],signs>>(4*side)) * (d*f32(1+2*scale));
+    }
+    // IQ2_S
+    let idx = byteAt(b+2+i*4+l) | (((high >> (l*2))&3)<<8);
+    let signs = byteAt(b+34+i*4+l);
+    let scale = (byteAt(b+74+i) >> ((l/2)*4)) & 15;
+    return signedGrid(tbl[IQ2S+idx*2+side],signs>>(4*side)) * (d*(0.5+f32(scale))*0.25);
+}
+
 fn weights(base: u32, j: u32, ty: u32) -> vec4f {
+    if (ty >= 16) { return iqWeights(base,j,ty); }
     if (ty == 2) { // Q4_0: the first 16 values occupy the low nibbles.
         let h = (j/32)*9;
         let d = unpack2x16float(w[base+h/2])[h&1];
@@ -27,8 +84,16 @@ fn weights(base: u32, j: u32, ty: u32) -> vec4f {
         let d = unpack2x16float(w[base+h/2])[h&1];
         return vec4f(unpack4xI8(word(base,h+1+(j%32)/2))) * d;
     }
-    if (ty == 12) { // Q4_K: eight (scale, minimum) pairs packed into 12 bytes
-        let b = base + (j/256)*36;
+    if (ty == 10) { // Q2_K
+        let b = base + (j/256)*21;
+        let sm = byteAt(b*4+(j/16)%16);
+        let d = unpack2x16float(w[b+20]);
+        let q = (w[b+4+((j/128)%2)*8+(j%32)/4] >> (((j/32)%4)*2)) & 0x03030303;
+        return vec4f(unpack4xU8(q)) * (d.x*f32(sm&15)) - d.y*f32(sm>>4);
+    }
+    if (ty == 12 || ty == 13) { // Q4_K and Q5_K share scales and minima.
+        let high = select(0u,8u,ty==13);
+        let b = base + (j/256)*(36+high);
         let i = (j/32)%8;
         let d = unpack2x16float(w[b]);
         let shift = (i%4)*8;
@@ -37,7 +102,8 @@ fn weights(base: u32, j: u32, ty: u32) -> vec4f {
         let hi = (w[b+3] >> shift) & 255;
         let sc = select(s&63, (hi&15) | ((s>>6)<<4), i>=4);
         let mn = select(m&63, (hi>>4) | ((m>>6)<<4), i>=4);
-        let q = (w[b+4+(i/2)*8+(j%32)/4] >> ((i%2)*4)) & 0x0f0f0f0f;
+        var q = (w[b+4+high+(i/2)*8+(j%32)/4] >> ((i%2)*4)) & 0x0f0f0f0f;
+        if (ty == 13) { q |= ((w[b+4+(j%32)/4] >> i) & 0x01010101) << 4; }
         return vec4f(unpack4xU8(q)) * (d.x*f32(sc)) - d.y*f32(mn);
     }
     if (ty == 14) { // Q6_K: 128 low bytes, 64 high, 16 signed scales, one half
@@ -94,7 +160,9 @@ fn embed(@builtin(global_invocation_id) g: vec3u) {
     var v = vec4f(0);
     for (var b = 0u; b < p.x.w; b++) {
         let token = u32(a[p.x.y + g.y + b]);
-        v += weights(p.x.x, (token + b*2017)*2048 + j, p.y.x);
+        // Only the vocabulary page containing this token writes its row.
+        if (token < p.y.y || token >= p.y.y+p.y.z) { return; }
+        v += weights(p.x.x, (token-p.y.y + b*2017)*2048 + j, p.y.x);
     }
     let at = p.x.z + g.y*2048 + j;
     for (var i = 0u; i < 4; i++) { a[at+i] = v[i]; }
@@ -143,10 +211,10 @@ fn conv(@builtin(global_invocation_id) g: vec3u) {
     for (var row = 0u; row < p.y.z; row++) {
         let pos = p.y.w + row;
         let src = p.x.y + row*3*d + i;
-        a[p.x.w + (pos%capacity)*d+i] = a[src] * a[src+2*d];
+        history[p.x.w + (pos%capacity)*d+i] = a[src] * a[src+2*d];
         var v = 0.0;
         for (var j = 0u; j < taps && j <= pos; j++) {
-            v += a[p.x.w + ((pos-j)%capacity)*d+i] * weight(p.x.x+i*taps+taps-1-j);
+            v += history[p.x.w + ((pos-j)%capacity)*d+i] * weight(p.x.x+i*taps+taps-1-j);
         }
         a[p.x.z+row*d+i] = v * a[src+d];
     }
@@ -174,12 +242,17 @@ fn rope(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_index) lane: 
         let angle = select(0.0, f32(pos)*pow(f32(p.z.z), -2.0*f32(i)/f32(d)), i < p.z.w);
         let c = cos(angle);
         let s = sin(angle);
-        a[dst+i] = c*x-s*y;
-        a[dst+i+d/2] = s*x+c*y;
+        if (key) {
+            history[dst+i] = c*x-s*y;
+            history[dst+i+d/2] = s*x+c*y;
+        } else {
+            a[dst+i] = c*x-s*y;
+            a[dst+i+d/2] = s*x+c*y;
+        }
     }
     if (key) {
         for (var i = lane; i < d; i += 32) {
-            a[dst+kv*d+i] = a[p.x.z + (g.y*kv+h)*d+i];
+            history[dst+kv*d+i] = a[p.x.z + (g.y*kv+h)*d+i];
         }
     }
 }
@@ -204,8 +277,8 @@ fn attend(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_index) lane
         var k = vec4f(0);
         var v = vec4f(0);
         for (var i = 0u; i < width; i++) {
-            k[i] = a[at+i*32];
-            v[i] = a[at+kv*d+i*32];
+            k[i] = history[at+i*32];
+            v[i] = history[at+kv*d+i*32];
         }
         let score = sum32(dot(q,k), lane)*inverseSqrt(f32(d));
         let mx = max(high,score);

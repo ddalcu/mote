@@ -41,15 +41,17 @@ export async function startGpu(log, { kernelsUrl, tensor }) {
   device.addEventListener('uncapturederror', (e) => log('GPU error: ' + e.error.message));
 
   const U = GPUBufferUsage;
-  const layout = device.createBindGroupLayout({
+  // The LFM kernels provide their own layout. Even creating the Qwen
+  // layout would fail on devices limited to eight storage bindings.
+  const layout = tensor ? null : device.createBindGroupLayout({
     entries: [
       ...Array.from({ length: SLOTS }, (_, s) => ({ binding: s, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } })),
       { binding: TABLES, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
     ],
   });
-  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
+  const pipelineLayout = layout && device.createPipelineLayout({ bindGroupLayouts: [layout] });
   // WebGPU rejects a writable buffer bound twice in a dispatch, so each unbound slot has its own dummy.
-  const dummies = Array.from({ length: SLOTS }, () => device.createBuffer({ size: 16, usage: U.STORAGE }));
+  const dummies = layout && Array.from({ length: SLOTS }, () => device.createBuffer({ size: 16, usage: U.STORAGE }));
 
   const buffers = []; // handle -> GPUBuffer
   const modules = []; // handle - 1 -> GPUShaderModule

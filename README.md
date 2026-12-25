@@ -29,14 +29,16 @@ Developed on an M5 Ultra and tested end to end on an M4 Max, a 16 GB M4 Mac mini
 
 ## LFM3 voice chat
 
-[Open the live demo](https://ddalcu.github.io/mote/) in a recent Safari or Chromium browser with WebGPU. Each model file must fit in a single GPU storage buffer. To run the same page locally, build the WebAssembly module and start the loopback server.
+[Open the live demo](https://ddalcu.github.io/mote/) in a recent Safari or Chromium browser with WebGPU. The engine splits weights and conversation history across buffers according to the device's binding limit. It still needs enough memory for the full model, history and working buffers. To run the same page locally, build the WebAssembly module and start the loopback server.
 
 ```sh
 ./build.sh wasm -Doptimize=ReleaseFast
 node web/serve.mjs
 ```
 
-On the live demo or [local page](http://127.0.0.1:8787/web/lfm.html), choose **Download from Hugging Face** if no model is cached. The [official Q4_0 model and audio projector](https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/tree/main) total 1.23 GB and are covered by the [LFM Open License](https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/blob/main/LICENSE). The browser stores the pair in private site storage where available. Clearing site data removes it. You can also select both files locally, including Q4_K_M (1.27 GB) or Q8_0 (2.15 GB).
+The default download is the [official Q4_0 model and audio projector](https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/tree/main) (1.23 GB, [LFM Open License](https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/blob/main/LICENSE)). On the live demo or [local page](http://127.0.0.1:8787/web/lfm.html), use the arrow beside Download to try [NANI-Nithin's smaller models](https://huggingface.co/NANI-Nithin/LFM3-Audio-2B-GGUF/tree/main). IQ2_M (851 MB) and IQ1_S (667 MB) include the same 180 MB LiquidAI projector in those totals. Both are experimental. IQ1_S can give incoherent answers or skip speech.
+
+Where supported, the browser caches each download in private site storage, shares the projector between models and reopens the last downloaded selection. Clearing site data removes the cache. You can also select a local model and projector pair, including Q4_K_M (1.27 GB) or Q8_0 (2.15 GB).
 
 Tap the mic once and allow access. The mic stays open until you tap the red phone. The bars show live microphone levels. Speak to interrupt a reply, or use Stop reply to keep the call open. Outside a call you can type, replay audio or start a new chat.
 

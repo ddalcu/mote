@@ -49,19 +49,31 @@ const T_KVALUES = 128;
 const T_IQ2XXS = 144;
 const T_IQ2XS = 656;
 const T_IQ1S = 1680;
-const table_words = 3728;
+const T_IQ2S = 3728;
+const T_IQ3S = 5776;
+const table_words = 6288;
 
 const packed_tables = packTables();
 
 fn packTables() [table_words]u32 {
-    @setEvalBranchQuota(20000);
+    @setEvalBranchQuota(40000);
     var t: [table_words]u32 = @splat(0);
     for (tables.ksigns_iq2xs, 0..) |s, i| t[T_SIGNS + i] = s;
     for (tables.kvalues_iq4nl, 0..) |v, i| t[T_KVALUES + i] = @bitCast(@as(i32, v));
     for (tables.iq2xxs_grid, 0..) |g, i| putGrid(&t, T_IQ2XXS, i, g);
     for (tables.iq2xs_grid, 0..) |g, i| putGrid(&t, T_IQ2XS, i, g);
     for (tables.iq1s_grid_gpu, 0..) |g, i| t[T_IQ1S + i] = g;
+    for (tables.iq2s_grid, 0..) |g, i| putGrid(&t, T_IQ2S, i, g);
+    for (tables.iq3s_grid, 0..) |g, i| t[T_IQ3S + i] = g;
     return t;
+}
+
+export fn iqTableData() [*]const u32 {
+    return &packed_tables;
+}
+
+export fn iqTableSize() usize {
+    return @sizeOf(@TypeOf(packed_tables));
 }
 
 fn putGrid(t: *[table_words]u32, base: usize, i: usize, g: u64) void {

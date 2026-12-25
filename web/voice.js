@@ -5,6 +5,8 @@ const $ = id => document.getElementById(id);
 const input = $('input'), mic = $('mic'), stop = $('stop'), status = $('status');
 const log = $('messages'), main = document.querySelector('main');
 const micIcon = mic.innerHTML, levels = $('levels');
+const menu = $('downloadMenu'), quant = $('quant'), download = $('download');
+let activeType;
 let model, recording, pending, output, playAt = 0;
 const sources = new Set();
 
@@ -38,6 +40,7 @@ requestAnimationFrame(wave);
 function update() {
   const playing = sources.size > 0;
   const live = !!recording;
+  menu.hidden = $('hint').hidden = !model || live || !!pending;
   input.disabled = !model || live || !!pending;
   input.hidden = live;
   levels.hidden = !live;
@@ -63,20 +66,45 @@ function showError(err) {
   status.textContent = err.message || String(err);
 }
 
-function chooseModel() {
-  $('hint').textContent = 'Download Q4_0 to this browser or open a local model and its audio projector.';
-  $('download').hidden = $('select').hidden = false;
+async function chooseModel() {
+  const type = quant.value;
+  const loaded = type === activeType;
+  menu.hidden = $('hint').hidden = false;
+  $('select').hidden = !!model;
+  menu.classList.toggle('loaded', loaded);
+  download.disabled = loaded;
+  const label = quant.selectedOptions[0].textContent;
+  download.textContent = loaded ? type+' · Loaded' : 'Download '+label;
+  const warning = type === 'IQ1_S' ? 'Experimental. Speech may be missing or unclear.'
+    : type === 'IQ2_M' ? 'Experimental. Answers may be less accurate.' : '';
+  $('hint').textContent = loaded ? warning : (type === 'Q4_0'
+    ? 'Download from Hugging Face'+(model ? '.' : ' or choose local files.')
+    : 'Community model by NANI-Nithin on Hugging Face. '+warning);
+  if (!loaded && await browserFiles(type).catch(() => null) && type === quant.value) {
+    download.textContent = 'Load '+label;
+    $('hint').textContent = warning;
+  }
 }
+quant.onchange = chooseModel;
 
 async function load(files) {
-  $('download').hidden = $('select').hidden = true;
+  const selected = !files;
+  const type = selected ? quant.value : files[0].name.match(/-(Q4_0|IQ2_M|IQ1_S)\.gguf$/)?.[1];
+  if (model) {
+    model.close();
+    model = activeType = null;
+    update();
+    $('device').textContent = 'WebGPU';
+    $('device').classList.remove('ready');
+  }
+  menu.hidden = $('select').hidden = true;
   $('hint').textContent = '';
   status.className = '';
   try {
     if (!files) {
-      status.textContent = 'Connecting to Hugging Face…';
+      status.textContent = 'Opening model…';
       let last = -1;
-      files = await browserFiles(fraction => {
+      files = await browserFiles(type, fraction => {
         const percent = Math.floor(fraction*100);
         if (percent !== last) status.textContent = 'Downloading model · ' + percent + '%';
         last = percent;
@@ -88,6 +116,12 @@ async function load(files) {
     });
     $('device').textContent = 'Local WebGPU';
     $('device').classList.add('ready');
+    if (type) quant.value = type;
+    activeType = type;
+    if (selected) {
+      try { localStorage.setItem('mote.lfm', type); } catch {}
+    }
+    chooseModel();
     update();
   } catch (e) {
     chooseModel();
@@ -95,7 +129,7 @@ async function load(files) {
   }
 }
 
-$('download').onclick = () => load();
+download.onclick = () => load();
 $('select').onclick = () => $('files').click();
 $('files').onchange = () => {
   const files = Array.from($('files').files);

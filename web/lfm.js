@@ -14,49 +14,62 @@ const LANG = '', ENC = 'a.', DEPTH = 'a.gen.code.', WAVE = 'a.gen.wav.tfm.';
 const EOS = 124900, TEXT_END = 125014, AUDIO_EOS = 2016;
 const ceil = (n, d) => Math.ceil(n / d);
 
-const revision = '16545e15b5d3a32fb419bc7a35a5874eff7ff830';
-const hub = 'https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/resolve/' + revision + '/';
-const sizes = [1049613856, 179553536];
+const liquid = { author: 'LiquidAI', revision: '16545e15b5d3a32fb419bc7a35a5874eff7ff830' };
+const community = { author: 'NANI-Nithin', revision: '9165169034d8bcbc81c231e772bf43cd77ab94f6' };
+const models = {
+  Q4_0: { ...liquid, size: 1049613856 },
+  IQ2_M: { ...community, size: 671154784 },
+  IQ1_S: { ...community, size: 487084640 },
+};
+const projector = { ...liquid, name: 'mmproj-LFM3-Audio-2B-Q4_0.gguf', size: 179553536 };
+const hubUrl = f => `https://huggingface.co/${f.author}/LFM3-Audio-2B-GGUF/resolve/${f.revision}/${f.name}`;
 const names = type => ['','mmproj-'].map(prefix => prefix+'LFM3-Audio-2B-'+type+'.gguf');
 
 // Only an explicit download may contact the Hub. Keep the pair in
 // origin-private storage so subsequent visits need no remote requests.
-export async function browserFiles(progress) {
-  const files = names('Q4_0');
+export async function browserFiles(type, progress) {
+  if (!Object.hasOwn(models,type)) return null;
+  const files = [{ ...models[type], name: names(type)[0] }, projector];
+  const total = models[type].size + projector.size;
   const root = await navigator.storage?.getDirectory?.().catch(() => null);
   if (!root || !globalThis.FileSystemFileHandle?.prototype.createWritable) {
     if (!progress) return null;
-    return Promise.all(files.map(name => httpEntry(name, hub+name)));
+    return Promise.all(files.map(f => httpEntry(f.name, hubUrl(f))));
   }
   const options = { create: !!progress };
-  const dir = await root.getDirectoryHandle('lfm3-'+revision, options);
   const entries = [];
-  let received = 0;
-  for (const [i,name] of files.entries()) {
+  let received = 0, downloading = false;
+  for (const f of files) {
+    const { name, size, revision } = f;
+    const dir = await root.getDirectoryHandle('lfm3-'+revision, options);
     const handle = await dir.getFileHandle(name, options);
     let file = await handle.getFile();
-    if (file.size !== sizes[i]) {
+    if (file.size !== size) {
       if (!progress) return null;
-      const response = await fetch(hub+name, { credentials: 'omit', referrerPolicy: 'no-referrer' });
+      downloading = true;
+      const response = await fetch(hubUrl(f), { credentials: 'omit', referrerPolicy: 'no-referrer' });
       if (!response.ok) throw new Error('Hugging Face download failed (HTTP '+response.status+')');
       const meter = new TransformStream({
         transform(chunk, controller) {
           received += chunk.byteLength;
-          progress(received/(sizes[0]+sizes[1]));
+          progress(received/total);
           controller.enqueue(chunk);
         },
       });
       await response.body.pipeThrough(meter).pipeTo(await handle.createWritable());
       file = await handle.getFile();
-      if (file.size !== sizes[i]) throw new Error('Incomplete download of '+name);
+      if (file.size !== size) throw new Error('Incomplete download of '+name);
     } else received += file.size;
     entries.push(fileEntry(file));
   }
+  if (downloading) progress(1);
   return entries;
 }
 
 export async function cachedFiles() {
-  const cached = await browserFiles().catch(() => null);
+  let type = 'Q4_0';
+  try { type = localStorage.getItem('mote.lfm') || type; } catch {}
+  const cached = await browserFiles(type).catch(() => null);
   if (cached) return cached;
   // Only the development server exposes the local Hugging Face cache.
   if (!['127.0.0.1','localhost','[::1]'].includes(location.hostname)) return null;
@@ -73,8 +86,8 @@ export async function loadLfm(files, progress = () => {}) {
   const log = msg => { failure = new Error(msg); };
   const { ex, gpu } = await open(files, log, (name, file, offset, size, type, k, n) => {
     if (offset + size > files[file].size) throw new Error('Truncated GGUF at ' + name);
-    if (![0,2,8,12,14].includes(type)) throw new Error('Select Q4_0, Q4_K_M or Q8_0 GGUF files');
-    tensors.set(name, { offset: offset/4, type, k, n });
+    if (![0,2,8,10,12,13,14,16,19,21,22].includes(type)) throw new Error('Unsupported GGUF type '+type+' in '+name);
+    tensors.set(name, { file, at: offset, size, type, k, n });
   });
   const { device } = gpu;
   try {
@@ -87,18 +100,77 @@ export async function loadLfm(files, progress = () => {}) {
   }
 }
 
+// Keep each layer and its history in one bind group, including both
+// Q/K scales and each bias/weight pair. Only the tied vocabulary can
+// exceed a whole binding on its own. Split it on complete token rows.
+function weightPages(tensors, cache, limit) {
+  const units = new Map();
+  const sorted = [...tensors].sort(([,a],[,b]) => a.file-b.file || a.at-b.at);
+  for (const [name,t] of sorted) {
+    if (name === 'token_embd.weight') {
+      const stride = t.size / t.n;
+      const rows = Math.floor((limit-4)/stride);
+      if (!rows || stride%4) throw new Error('Invalid vocabulary row size');
+      const parts = [];
+      for (let first = 0; first < t.n; first += rows) {
+        const n = Math.min(t.n-first,rows);
+        const part = { ...t, first, n, at: t.at+first*stride, size: n*stride };
+        parts.push(part);
+        units.set(name+first, [part]);
+      }
+      t.parts = parts;
+      continue;
+    }
+    const block = name.match(/^(?:.*\.)?blk\.\d+\./)?.[0];
+    const key = block || (name === DEPTH+'mask_embd' ? DEPTH+'embd' : name.replace(/\.(weight|bias)$/, ''));
+    if (!units.has(key)) units.set(key, []);
+    units.get(key).push(t);
+  }
+  const pages = [];
+  let page;
+  for (const [key,unit] of units) {
+    const bytes = unit.reduce((n,t) => n+t.size, 0);
+    const history = cache.get(key);
+    const extra = history?.words || 0;
+    if (bytes+4 > limit || extra*4 > limit) throw new Error(key+' exceeds the GPU limit of '+Math.floor(limit/1048576)+' MiB');
+    if (!page || page.size+bytes > limit || (page.words+extra)*4 > limit) {
+      // Offset zero is the shader sentinel for an absent bias.
+      page = { size: 4, words: 0, runs: [] };
+      pages.push(page);
+    }
+    if (history) {
+      history.offset = page.words;
+      page.words += extra;
+    }
+    for (const t of unit) {
+      t.page = page;
+      t.offset = page.size/4;
+      const last = page.runs.at(-1);
+      if (last && last.file === t.file && last.at+last.size === t.at) last.size += t.size;
+      else page.runs.push({ file: t.file, at: t.at, dst: page.size, size: t.size });
+      page.size += t.size;
+    }
+  }
+  return pages;
+}
+
 async function createModel(ex, device, files, tensors, progress, check) {
   const { STORAGE, COPY_DST, COPY_SRC, UNIFORM, MAP_READ } = GPUBufferUsage;
   const buffer = (size, usage) => device.createBuffer({ size, usage });
-  const limit = device.limits.maxStorageBufferBindingSize;
-  if (files.some(f => f.size > limit)) throw new Error('The model exceeds this GPU’s storage buffer limit');
+  const limit = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
   const queue = device.queue;
   const tensor = name => {
     const t = tensors.get(name);
     if (!t) throw new Error('Missing tensor ' + name);
     return t;
   };
-  const w = name => tensor(name + '.weight').offset;
+  // Select the page for the next dispatch. Operations without weights
+  // reuse the preceding binding (in particular, attend follows rope).
+  function bind(t) {
+    group = t.page.group;
+    return t.offset;
+  }
+  const w = name => bind(tensor(name + '.weight'));
   const bias = name => tensors.get(name + '.bias')?.offset || 0;
 
   // Activations, recurrent state and KV storage. The four trunks share
@@ -113,21 +185,23 @@ async function createModel(ex, device, files, tensors, progress, check) {
   const mel = reserve(MEL_FRAMES*128);
   const convA = reserve(MEL_FRAMES/2*64*256), convB = reserve(MEL_FRAMES/4*32*256);
   const cache = new Map();
-  for (const [prefix, layers, capacity] of [[LANG,24,KV_ROWS],[ENC,17,32+CHUNK],[DEPTH,3,12],[WAVE,8,MAX_SLOTS*6]]) {
+  for (const [prefix, layers, capacity] of [[LANG,24,KV_ROWS],[ENC,17,32+CHUNK],[DEPTH,3,12],[WAVE,8,30+CODEC_CHUNK*6]]) {
     for (let i = 0; i < layers; i++) {
       const b = prefix + 'blk.' + i + '.';
       const attn = tensors.get(b + 'attn_k.weight');
       const conv = tensors.get(b + (prefix ? 'conv_dw' : 'shortconv.conv') + '.weight');
-      const rows = attn ? capacity : conv.k + (prefix === LANG ? MAX_SLOTS : 0);
-      cache.set(b, { offset: reserve(rows * (attn ? attn.n*2 : conv.n)), rows });
+      const window = prefix === LANG && i%4 === 0 ? 256+MAX_SLOTS+CHUNK : capacity;
+      const rows = attn ? window : conv.k + (prefix === LANG ? MAX_SLOTS : 0);
+      cache.set(b, { words: rows * (attn ? attn.n*2 : conv.n), rows });
     }
   }
+  const pages = weightPages(tensors, cache, limit);
   const state = buffer(words*4, STORAGE | COPY_DST | COPY_SRC);
   const params = new Uint32Array(1024*64); // 256-byte dynamic offsets
   const uniforms = buffer(params.byteLength, UNIFORM | COPY_DST);
   const readback = buffer(128000*4, MAP_READ | COPY_DST);
   const bindings = device.createBindGroupLayout({
-    entries: ['read-only-storage','storage','uniform'].map((type,binding) => ({
+    entries: ['read-only-storage','storage','uniform','storage','read-only-storage'].map((type,binding) => ({
       binding, visibility: GPUShaderStage.COMPUTE, buffer: { type, hasDynamicOffset: binding === 2 },
     })),
   });
@@ -154,34 +228,39 @@ async function createModel(ex, device, files, tensors, progress, check) {
     compiling.push(compile(`linear${ty}/${batch}`, 'linear', { ty, batch }));
   }
   await Promise.all(compiling);
-  const groups = [];
+  const tables = buffer(ex.iqTableSize(), STORAGE | COPY_DST);
+  queue.writeBuffer(tables, 0, ex.memory.buffer, ex.iqTableData(), tables.size);
+  const total = pages.reduce((n,p) => n+p.size-4, 0);
   let sent = 0;
-  for (const file of files) {
-    const weights = buffer(file.size, STORAGE | COPY_DST);
-    for (let i = 0; i < file.size; i += 32<<20) {
-      const n = Math.min(file.size - i, 32<<20);
-      const bytes = await file.read(i, n);
+  for (const page of pages) {
+    const weights = buffer(page.size, STORAGE | COPY_DST);
+    const history = buffer(Math.max(4,page.words*4), STORAGE);
+    for (const run of page.runs) for (let i = 0; i < run.size; i += 16<<20) {
+      const n = Math.min(run.size - i, 16<<20);
+      const file = files[run.file];
+      const bytes = await file.read(run.at+i, n);
       if (bytes.byteLength !== n) throw new Error('Incomplete read of ' + file.name);
-      queue.writeBuffer(weights, i, bytes);
+      queue.writeBuffer(weights, run.dst+i, bytes);
       sent += n;
-      progress(sent / (files[0].size + files[1].size));
-      if (i % (256<<20) === 0) await queue.onSubmittedWorkDone();
+      progress(sent / total);
+      if (sent % (64<<20) < n) await queue.onSubmittedWorkDone();
       check();
     }
-    groups.push(device.createBindGroup({ layout: bindings, entries: [
+    page.group = device.createBindGroup({ layout: bindings, entries: [
       { binding: 0, resource: { buffer: weights } },
       { binding: 1, resource: { buffer: state } },
       { binding: 2, resource: { buffer: uniforms, size: 64 } },
-    ] }));
+      { binding: 3, resource: { buffer: history } },
+      { binding: 4, resource: { buffer: tables } },
+    ] });
   }
   await queue.onSubmittedWorkDone();
   check();
 
   let encoder, pass, used, group;
-  function begin(file) {
+  function begin() {
     encoder = device.createCommandEncoder();
     pass = encoder.beginComputePass();
-    group = groups[file];
     used = 0;
   }
   function cmd(name, grid, ...values) {
@@ -204,10 +283,19 @@ async function createModel(ex, device, files, tensors, progress, check) {
     return result;
   }
   function linear(name, src, dst, rows, heads = false) {
-    const { offset, k, n, type } = tensor(name + '.weight');
+    const t = tensor(name + '.weight');
+    const { k, n, type } = t;
+    if (t.parts) {
+      // Tied text head: each page writes a disjoint interval of logits.
+      for (const part of t.parts) {
+        cmd(`linear${type}/1`, [Math.min(part.n,64000),1,ceil(part.n,64000)],
+            bind(part), k, part.n, 0, src, dst+part.first, 0, 0, 1);
+      }
+      return;
+    }
     const batch = rows >= 4 && !heads ? 4 : 1;
     cmd(`linear${type}/${batch}`, [Math.min(n,64000), ceil(rows,batch), ceil(n,64000)],
-        offset, k, n, 0, src, dst, bias(name), heads ? n : 0, rows);
+        bind(t), k, n, 0, src, dst, bias(name), heads ? n : 0, rows);
   }
   function norm(name, src, dst, d, rows, residual = false, stride = 0) {
     cmd('norm', [rows], name ? w(name) : 0, src, dst, d, +residual, +!!name, bias(name), stride);
@@ -236,7 +324,7 @@ async function createModel(ex, device, files, tensors, progress, check) {
       } else {
         const filter = tensor(b + (lang ? 'shortconv.conv' : 'conv_dw') + '.weight');
         linear(b + (lang ? 'shortconv.in_proj' : 'conv_pw1'), tmp, u, rows);
-        cmd('conv', [d/128], filter.offset,u,v,memory.offset, d,filter.k,rows,pos,memory.rows);
+        cmd('conv', [d/128], bind(filter),u,v,memory.offset, d,filter.k,rows,pos,memory.rows);
         linear(b + (lang ? 'shortconv.out_proj' : 'conv_pw2'), v, y, rows);
       }
       const sandwich = lang || prefix === WAVE;
@@ -258,11 +346,12 @@ async function createModel(ex, device, files, tensors, progress, check) {
     if (input) {
       const frame = input instanceof Float32Array;
       queue.writeBuffer(state, ids*4, frame ? input : Float32Array.from(input));
-      begin(frame ? 1 : 0);
+      begin();
       const table = tensor(frame ? DEPTH+'out_embd.weight' : 'token_embd.weight');
-      cmd('embed', [4,rows], table.offset,ids,x,frame ? 12 : 1,table.type);
+      for (const part of table.parts || [table]) {
+        cmd('embed', [4,rows], bind(part),ids,x,frame ? 12 : 1,table.type,part.first || 0,part.n);
+      }
     }
-    group = groups[0];
     trunk(LANG, 24, 2048, rows, position, CTX);
     position += rows;
     const hidden = tmp + (rows-1)*2048;
@@ -273,7 +362,6 @@ async function createModel(ex, device, files, tensors, progress, check) {
       return (await submit(best,1))[0];
     }
     if (next === 'audio') {
-      group = groups[1];
       linear(DEPTH+'proj_in', hidden, projected, 1);
     }
     await submit();
@@ -288,7 +376,7 @@ async function createModel(ex, device, files, tensors, progress, check) {
     floats(0,pcm.length).set(pcm);
     ex.logMel(scratch, pcm.length, frames, scratch+PCM_WINDOW*4);
     queue.writeBuffer(state, mel*4, floats(PCM_WINDOW,frames*128));
-    begin(1);
+    begin();
     let bins = 128;
     for (const i of [0,2,5]) {
       const name = 'a.conv1d.' + i;
@@ -360,9 +448,9 @@ async function createModel(ex, device, files, tensors, progress, check) {
     const result = new Float32Array(12).fill(-1);
     for (let at = 0; at < 12; at += 4) {
       queue.writeBuffer(state, codes*4, result);
-      begin(1);
+      begin();
       const table = tensor(DEPTH+'embd.weight');
-      cmd('slots', [2,12], table.offset,projected,codes,x,tensor(DEPTH+'mask_embd').offset,table.type);
+      cmd('slots', [2,12], bind(table),projected,codes,x,tensor(DEPTH+'mask_embd').offset,table.type);
       trunk(DEPTH, 3, 1024, 12, 0, 0);
       norm(DEPTH+'head_norm', tmp, x, 1024, 12, false, 1024);
       linear(DEPTH+'embd', x, logits, 12, true);
@@ -384,7 +472,7 @@ async function createModel(ex, device, files, tensors, progress, check) {
     const count = n*6;
     if (n) {
       queue.writeBuffer(state, codes*4, Float32Array.from(frames));
-      begin(1);
+      begin();
       const quant = 'a.gen.wav.quant.first.';
       cmd('fsq', [n], w(quant+'codebook'),codes,u);
       linear(quant+'out_proj', u, v, n);

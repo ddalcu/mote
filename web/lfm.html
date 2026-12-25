@@ -35,9 +35,17 @@ p { margin:0; color:var(--muted) }
 #privacy { display:inline-flex; align-items:center; gap:6px; font-size:14px; font-weight:600; border-radius:20px; padding:4px 12px; background:var(--mint); color:var(--green); margin:4px 0 10px }
 #privacy svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round }
 #hint:not(:empty) { margin-top:16px }
-#download,#select { margin:16px auto 0 }
-#download { border-radius:24px; padding:11px 20px; color:white; background:var(--green) }
-#download:hover { background:#074d3d }
+#downloadMenu,#select { margin:16px auto 0 }
+#downloadMenu { display:flex; width:fit-content; color:white; background:var(--green); border-radius:24px; overflow:hidden }
+#downloadMenu.loaded { color:var(--green); background:var(--mint) }
+#download { padding:11px 16px 11px 20px; min-height:46px }
+#download:disabled { opacity:1 }
+#download:hover:enabled,#downloadMenu label:hover { background:#074d3d; color:white }
+#downloadMenu:focus-within { outline:2px solid #1b9472; outline-offset:3px }
+#downloadMenu label { position:relative; display:grid; place-items:center; width:46px; border-left:1px solid #ffffff65 }
+#downloadMenu.loaded label { border-color:#07664e30 }
+#downloadMenu svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round }
+#quant { position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:pointer; font-size:16px }
 #messages,footer { width:min(740px,100%); margin:0 auto; padding:0 20px }
 #messages { display:flex; flex-direction:column; gap:32px; padding-top:30px; padding-bottom:26px }
 #messages:empty { display:none }
@@ -79,7 +87,17 @@ footer p { text-align:center; font-size:12px; margin-top:13px }
     <p>The AI runs on your device. Your voice and messages never leave this browser.</p>
     <p id="hint"></p>
     <input type="file" id="files" accept=".gguf" multiple hidden>
-    <button id="download" hidden>Download from Hugging Face · 1.23 GB</button>
+    <div id="downloadMenu" hidden>
+      <button id="download" type="button"></button>
+      <label>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 8 5 5 5-5"/></svg>
+        <select id="quant" aria-label="Choose model size">
+          <option value="Q4_0">Q4_0 · 1.23 GB</option>
+          <option value="IQ2_M">IQ2_M · 851 MB</option>
+          <option value="IQ1_S">IQ1_S · 667 MB</option>
+        </select>
+      </label>
+    </div>
     <button id="select" hidden>Choose both GGUF files</button>
   </section>
   <section id="messages" role="log" aria-label="Conversation"></section>
