@@ -4,6 +4,7 @@ import { open, encode, httpEntry } from './engine.js';
 import { fileEntry } from './runtime.js';
 
 const CTX = 4096, CHUNK = 32, MAX_SLOTS = 512, CODEC_CHUNK = 4;
+export const android = navigator.userAgentData?.platform === 'Android' || /\bAndroid\b/i.test(navigator.userAgent);
 // Keep a reply's worth of extra rows so rewinding unplayed speech
 // leaves the entire preceding attention and convolution window intact.
 const KV_ROWS = CTX + MAX_SLOTS + CHUNK;

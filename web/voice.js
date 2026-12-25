@@ -1,5 +1,5 @@
 import { fileEntry } from './runtime.js';
-import { loadLfm, cachedFiles, browserFiles } from './lfm.js';
+import { android, loadLfm, cachedFiles, browserFiles } from './lfm.js';
 
 const $ = id => document.getElementById(id);
 const input = $('input'), mic = $('mic'), stop = $('stop'), status = $('status');
@@ -493,7 +493,9 @@ window.addEventListener('pagehide', () => {
 });
 
 try {
-  const files = await cachedFiles();
+  $('androidWarning').hidden = !android;
+  // On Android, wait for an explicit tap even if the GGUFs are cached.
+  const files = android ? null : await cachedFiles();
   if (files) await load(files);
   else {
     chooseModel();

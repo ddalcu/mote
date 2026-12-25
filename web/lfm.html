@@ -34,6 +34,9 @@ p { margin:0; color:var(--muted) }
 #intro p { max-width:430px; margin-inline:auto; text-wrap:balance }
 #privacy { display:inline-flex; align-items:center; gap:6px; font-size:14px; font-weight:600; border-radius:20px; padding:4px 12px; background:var(--mint); color:var(--green); margin:4px 0 10px }
 #privacy svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round }
+#androidWarning { display:flex; gap:10px; max-width:360px; margin:18px auto 0; padding:12px 14px; text-align:left; color:#803b10; background:#fff2df; border:1px solid #edc58b; border-radius:14px; font-size:14px; line-height:1.45 }
+#androidWarning svg { width:20px; height:20px; flex:none; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+#androidWarning strong { display:block; margin-bottom:2px }
 #hint:not(:empty) { margin-top:16px }
 #downloadMenu,#select { margin:16px auto 0 }
 #downloadMenu { display:flex; width:fit-content; color:white; background:var(--green); border-radius:24px; overflow:hidden }
@@ -71,6 +74,7 @@ form:focus-within { border-color:#8fb8a7 }
 #send { background:var(--ink) }
 footer p { text-align:center; font-size:12px; margin-top:13px }
 @media(max-width:600px) { header { padding:16px } nav { gap:10px } .meta { display:none } .brand { gap:6px } .brand small { padding-left:9px; margin-left:3px; font-size:12px } #new { font-size:12px; padding:7px 10px } #messages,footer { padding-inline:14px } }
+@media(max-height:740px) { #intro:has(#androidWarning:not([hidden])) #wave { width:150px } }
 @media(max-height:590px) { #wave { width:180px } #intro { padding:0 10px } footer p { display:none } }
 </style>
 </head>
@@ -85,6 +89,10 @@ footer p { text-align:center; font-size:12px; margin-top:13px }
     <h1>Talk to LFM</h1>
     <div id="privacy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3.5 5.5V11c0 5 4 9 8.5 11 4.5-2 8.5-6 8.5-11V5.5Z"/><path d="m8 12 3 3 5-6"/></svg>100% local</div>
     <p>The AI runs on your device. Your voice and messages never leave this browser.</p>
+    <aside id="androidWarning" role="alert" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3Z"/><path d="M12 9v5m0 3v.1"/></svg>
+      <div><strong>Android warning</strong>This app may freeze or crash your phone. You may need to force a restart.</div>
+    </aside>
     <p id="hint"></p>
     <input type="file" id="files" accept=".gguf" multiple hidden>
     <div id="downloadMenu" hidden>
