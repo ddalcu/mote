@@ -487,9 +487,13 @@ input.form.onsubmit = async e => {
   input.value = '';
   send(value);
 };
-window.addEventListener('pagehide', () => {
+function stopChat() {
   if (recording) endCall();
-  else cancel();
+  else if (pending || sources.size) cancel();
+}
+window.addEventListener('pagehide', stopChat);
+if (android) document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopChat();
 });
 
 try {

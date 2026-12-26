@@ -4,7 +4,7 @@
 <link rel="icon" href="data:,">
 <pre id="out">Opening the cached LFM3-Audio GGUFs…</pre>
 <script type="module">
-import { cachedFiles, loadLfm } from './lfm.js';
+import { android, cachedFiles, loadLfm } from './lfm.js';
 import { encode } from './engine.js';
 
 const out = document.querySelector('#out');
@@ -12,15 +12,46 @@ let model;
 async function turn(input) {
   let text = '';
   const audio = [];
-  await model.reply(input, { onText: s => text += s, onAudio: pcm => audio.push(pcm) });
+  const start = performance.now();
+  let firstAudio, lastAudio;
+  // Time only the first text burst. Later tokens interleave speech frames.
+  let first, rate, tokens = 0;
+  await model.reply(input, {
+    onText(s) {
+      text += s;
+      if (!s || audio.length) return;
+      if (++tokens === 1) first = performance.now();
+      if (tokens === 6) rate = 5000 / (performance.now() - first);
+    },
+    onAudio(pcm) {
+      lastAudio = performance.now();
+      firstAudio ??= lastAudio;
+      audio.push(pcm);
+    },
+  });
   const samples = audio.reduce((n, a) => n + a.length, 0);
   out.textContent += '\n' + text + ' (' + samples + ' samples)';
+  if (rate) out.textContent += '\nFirst five text decode steps · ' + rate.toFixed(2) + ' tokens/s';
   if (!samples || samples % 1920 || !audio.every(a => a.every(Number.isFinite)) ||
       !audio.some(a => a.some(v => Math.abs(v) > .01))) throw new Error('Invalid 24 kHz audio');
+  out.textContent += '\nFirst audio · ' + Math.round(firstAudio-start) + ' ms';
+  if (lastAudio > firstAudio) {
+    const seconds = (samples-audio[0].length) / 24000;
+    const speed = seconds * 1000 / (lastAudio-firstAudio);
+    out.textContent += ' · ' + speed.toFixed(2) + '× playback speed after first chunk';
+  }
   return { text, audio, samples };
 }
 
 try {
+  if (android) {
+    out.textContent = 'This runs several full voice turns. An earlier build froze a Pixel 10.\n';
+    const run = document.createElement('button');
+    run.textContent = 'Run voice check';
+    out.append(run);
+    await new Promise(resolve => run.onclick = resolve);
+    out.textContent = 'Opening the cached LFM3-Audio GGUFs…';
+  }
   const files = await cachedFiles();
   if (!files) throw new Error('Run web/serve.mjs with the two GGUFs');
   model = await loadLfm(files);

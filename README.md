@@ -40,13 +40,15 @@ The default download is the [official Q4_0 model and audio projector](https://hu
 
 Where supported, the browser caches each download in private site storage, shares the projector between models and reopens the last downloaded selection. Clearing site data removes the cache. You can also select a local model and projector pair, including Q4_K_M (1.27 GB) or Q8_0 (2.15 GB).
 
+Android support is experimental. A Pixel 10 froze during inference with an earlier build. The local Android build waits for a tap before loading cached weights, limits GPU work to one small submission at a time and stops the call when you switch away. Sustained voice chat on the Pixel remains unverified.
+
 Tap the mic once and allow access. The mic stays open until you tap the red phone. The bars show live microphone levels. Speak to interrupt a reply, or use Stop reply to keep the call open. Outside a call you can type, replay audio or start a new chat.
 
 Mote feeds LFM speech in roughly 320 ms blocks while you talk. A pause of about 0.72 seconds ends the input and starts a streaming text and 24 kHz speech reply. LFM alternates between input and output. The browser keeps listening during playback, stops the audio when you speak and rolls the model back to the last played 80 ms speech frame. Text and speech are generated in groups, so the transcript can lead the audio. Headphones help if speaker echo triggers interruptions. The model uses a rolling 4,096-position window and allows up to 512 text tokens and speech frames combined per reply.
 
 For a static site, serve `web/` (including `mote.wasm`) and `kernels/webgpu/` over HTTPS. No model hosting is required. The browser contacts Hugging Face only when you choose to download. Microphone capture, inference and playback run in the tab.
 
-On loopback, the page also checks the development server for a local Hugging Face cache, preferring Q8_0. You can pass a directory containing the pair to `node web/serve.mjs`. The [speech check](http://127.0.0.1:8787/web/lfm-check.html) uses cached weights to check a spoken question and a follow-up after a simulated interruption without using the microphone.
+On loopback outside Android, the page also checks the development server for a local Hugging Face cache, preferring Q8_0. You can pass a directory containing the pair to `node web/serve.mjs`. The [speech check](http://127.0.0.1:8787/web/lfm-check.html) uses cached weights to check a spoken question and a follow-up after a simulated interruption without using the microphone.
 
 ## Models
 

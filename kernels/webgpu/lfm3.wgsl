@@ -121,13 +121,37 @@ fn weights(base: u32, j: u32, ty: u32) -> vec4f {
     return vec4f(weight(at),weight(at+1),weight(at+2),weight(at+3));
 }
 
-// One output per workgroup. Reuse each weight across four rows for
-// prompt chunks, encoder frames, MaskGIT slots and the codec.
+// Reuse each weight across four rows for prompt chunks, encoder frames,
+// MaskGIT slots and the codec. Short audio projections can also share
+// each activation across two output channels.
 override batch: u32 = 1;
 override ty: u32 = 8;
+override paired: bool = false;
+
+fn rowDots(v: vec4f, src: u32, k: u32, row: u32) -> vec4f {
+    var s = vec4f(dot(v, four(src)), 0, 0, 0);
+    if (batch == 4) {
+        if (row+1 < p.z.x) { s.y = dot(v, four(src + k)); }
+        if (row+2 < p.z.x) { s.z = dot(v, four(src + 2*k)); }
+        if (row+3 < p.z.x) { s.w = dot(v, four(src + 3*k)); }
+    }
+    return s;
+}
+
+fn writeLinear(sums: vec4f, lane: u32, dst: u32, n: u32, r: u32, row: u32) {
+    let total = sum4(sums, lane);
+    if (lane == 0) {
+        var bias = 0.0;
+        if (p.y.z != 0) { bias = weight(p.y.z + r); }
+        for (var i = 0u; i < batch && row+i < p.z.x; i++) {
+            a[dst + i*n + r] = total[i] + bias;
+        }
+    }
+}
+
 @compute @workgroup_size(32)
 fn linear(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let r = g.x + 64000*g.z;
+    let r = p.x.w + g.x * select(1u,2u,paired) + 64000*g.z;
     let k = p.x.y;
     let n = p.x.z;
     if (r >= n) { return; }
@@ -137,20 +161,15 @@ fn linear(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_index) lane
     // For tied audio heads the slot selects a separate matrix.
     let start = (r + p.y.w * row) * k;
     var sums = vec4f(0);
+    var second = vec4f(0);
     for (var j = lane*4; j < k; j += 128) {
-        let v = weights(p.x.x, start+j, ty);
-        for (var i = 0u; i < batch && row+i < p.z.x; i++) {
-            sums[i] += dot(v, four(src + i*k + j));
+        sums += rowDots(weights(p.x.x, start+j, ty), src+j, k, row);
+        if (paired && r+1 < n) {
+            second += rowDots(weights(p.x.x, start+j+k, ty), src+j, k, row);
         }
     }
-    let total = sum4(sums, lane);
-    if (lane == 0) {
-        var bias = 0.0;
-        if (p.y.z != 0) { bias = weight(p.y.z + r); }
-        for (var i = 0u; i < batch && row+i < p.z.x; i++) {
-            a[dst + i*n + r] = total[i] + bias;
-        }
-    }
+    writeLinear(sums, lane, dst, n, r, row);
+    if (paired && r+1 < n) { writeLinear(second, lane, dst, n, r+1, row); }
 }
 
 // Text or speech input: one tied embedding, or the sum over 12 codebooks.

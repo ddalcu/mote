@@ -5,6 +5,10 @@ import { fileEntry } from './runtime.js';
 
 const CTX = 4096, CHUNK = 32, MAX_SLOTS = 512, CODEC_CHUNK = 4;
 export const android = navigator.userAgentData?.platform === 'Android' || /\bAndroid\b/i.test(navigator.userAgent);
+// Keep Android prefill to one batch of four rows. The codec and depth
+// networks still need scratch for their full 24 and 12 rows respectively.
+const INPUT_ROWS = android ? 4 : CHUNK;
+const MAX_GROUPS = 4096, MAX_DISPATCHES = 16;
 // Keep a reply's worth of extra rows so rewinding unplayed speech
 // leaves the entire preceding attention and convolution window intact.
 const KV_ROWS = CTX + MAX_SLOTS + CHUNK;
@@ -223,28 +227,36 @@ async function createModel(ex, device, files, tensors, progress, check) {
   async function compile(name, entryPoint, constants = {}) {
     pipes[name] = await device.createComputePipelineAsync({ layout, compute: { module, entryPoint, constants } });
   }
-  const types = new Set([...tensors.values()].map(t => t.type));
+  // A pair of short audio rows fits the same 2,048-weight budget as
+  // one language row. Only compile the variants present in these GGUFs.
+  const paired = t => android && t.k <= 1024;
+  const linearKey = (t,batch) => `linear${t.type}/${batch}` + (paired(t) ? 'x2' : '');
+  const variants = new Set();
   const compiling = kernels.map(name => compile(name, name));
-  for (const ty of types) for (const batch of [1,4]) {
-    compiling.push(compile(`linear${ty}/${batch}`, 'linear', { ty, batch }));
+  for (const t of tensors.values()) for (const batch of [1,4]) {
+    const key = linearKey(t,batch);
+    if (variants.has(key)) continue;
+    variants.add(key);
+    compiling.push(compile(key, 'linear', { ty: t.type, batch, paired: paired(t) }));
   }
   await Promise.all(compiling);
   const tables = buffer(ex.iqTableSize(), STORAGE | COPY_DST);
   queue.writeBuffer(tables, 0, ex.memory.buffer, ex.iqTableData(), tables.size);
+  const upload = android ? 4<<20 : 16<<20;
   const total = pages.reduce((n,p) => n+p.size-4, 0);
   let sent = 0;
   for (const page of pages) {
     const weights = buffer(page.size, STORAGE | COPY_DST);
     const history = buffer(Math.max(4,page.words*4), STORAGE);
-    for (const run of page.runs) for (let i = 0; i < run.size; i += 16<<20) {
-      const n = Math.min(run.size - i, 16<<20);
+    for (const run of page.runs) for (let i = 0; i < run.size; i += upload) {
+      const n = Math.min(run.size - i, upload);
       const file = files[run.file];
       const bytes = await file.read(run.at+i, n);
       if (bytes.byteLength !== n) throw new Error('Incomplete read of ' + file.name);
       queue.writeBuffer(weights, run.dst+i, bytes);
       sent += n;
       progress(sent / total);
-      if (sent % (64<<20) < n) await queue.onSubmittedWorkDone();
+      if (android || sent % (64<<20) < n) await queue.onSubmittedWorkDone();
       check();
     }
     page.group = device.createBindGroup({ layout: bindings, entries: [
@@ -258,24 +270,54 @@ async function createModel(ex, device, files, tensors, progress, check) {
   await queue.onSubmittedWorkDone();
   check();
 
-  let encoder, pass, used, group;
+  let group, remaining, dispatches;
+  const commands = [];
   function begin() {
-    encoder = device.createCommandEncoder();
-    pass = encoder.beginComputePass();
-    used = 0;
+    commands.length = 0;
+    remaining = MAX_GROUPS;
+    dispatches = 0;
+  }
+  function record(name, grid, cost, values) {
+    const split = android && cost > remaining;
+    if (android) {
+      if (cost > MAX_GROUPS) throw new Error('GPU dispatch too large for Android: ' + name);
+      if (split) {
+        remaining = MAX_GROUPS;
+        dispatches = 0;
+      }
+      remaining -= cost;
+      if (++dispatches === MAX_DISPATCHES) remaining = 0;
+    }
+    params.set(values, commands.length*64);
+    commands.push({ pipeline: pipes[name], group, grid, split });
   }
   function cmd(name, grid, ...values) {
-    params.set(values, used);
-    pass.setPipeline(pipes[name]);
-    pass.setBindGroup(0, group, [used*4]);
-    pass.dispatchWorkgroups(...grid);
-    used += 64;
+    record(name, grid, grid[0] * (grid[1] ?? 1) * (grid[2] ?? 1), values);
   }
-  async function submit(at = 0, count = 0) {
-    pass.end();
-    queue.writeBuffer(uniforms, 0, params, 0, used);
-    if (count) encoder.copyBufferToBuffer(state, at*4, readback, 0, count*4);
-    queue.submit([encoder.finish()]);
+  // A pass boundary alone doesn't drain the GPU queue. On Android, wait
+  // before encoding the next batch. All batches share one uniform upload.
+  async function submit(signal, at = 0, count = 0) {
+    queue.writeBuffer(uniforms, 0, params, 0, commands.length*64);
+    for (let i = 0; i < commands.length;) {
+      signal?.throwIfAborted();
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginComputePass();
+      do {
+        const c = commands[i];
+        pass.setPipeline(c.pipeline);
+        pass.setBindGroup(0, c.group, [i*256]);
+        pass.dispatchWorkgroups(...c.grid);
+        i++;
+      } while (i < commands.length && !commands[i].split);
+      pass.end();
+      const read = count && i === commands.length;
+      if (read) encoder.copyBufferToBuffer(state, at*4, readback, 0, count*4);
+      queue.submit([encoder.finish()]);
+      if (android && !read) {
+        await queue.onSubmittedWorkDone();
+        check();
+      }
+    }
     if (!count) return;
     await readback.mapAsync(GPUMapMode.READ, 0, count*4);
     const result = new Float32Array(readback.getMappedRange(0, count*4)).slice();
@@ -285,18 +327,25 @@ async function createModel(ex, device, files, tensors, progress, check) {
   }
   function linear(name, src, dst, rows, heads = false) {
     const t = tensor(name + '.weight');
-    const { k, n, type } = t;
-    if (t.parts) {
-      // Tied text head: each page writes a disjoint interval of logits.
-      for (const part of t.parts) {
-        cmd(`linear${type}/1`, [Math.min(part.n,64000),1,ceil(part.n,64000)],
-            bind(part), k, part.n, 0, src, dst+part.first, 0, 0, 1);
+    const batch = !heads && (rows >= 4 || (android && rows > 1)) ? 4 : 1;
+    const height = ceil(rows,batch);
+    const channels = paired(t) ? 2 : 1;
+    const pipeline = linearKey(t,batch);
+    // Account for the widest feed-forward rows (7,680 weights).
+    const cost = height * ceil(t.k*channels,2048);
+    // Tile output channels, keeping the full row stride for biases,
+    // codebook heads and all rows of a batched projection.
+    for (const part of t.parts || [t]) {
+      const { k, n } = part;
+      for (let first = 0; first < n;) {
+        // Fill the tail of the current batch before starting a fresh one.
+        const room = remaining >= cost ? remaining : MAX_GROUPS;
+        const width = android ? Math.min(Math.floor(room/cost),ceil(n-first,channels)) : n;
+        record(pipeline, [Math.min(width,64000),height,ceil(width,64000)], width*cost,
+            [bind(part), k, n, first, src, dst+(part.first || 0), bias(name), heads ? n : 0, rows]);
+        first += width*channels;
       }
-      return;
     }
-    const batch = rows >= 4 && !heads ? 4 : 1;
-    cmd(`linear${type}/${batch}`, [Math.min(n,64000), ceil(rows,batch), ceil(n,64000)],
-        bind(t), k, n, 0, src, dst, bias(name), heads ? n : 0, rows);
   }
   function norm(name, src, dst, d, rows, residual = false, stride = 0) {
     cmd('norm', [rows], name ? w(name) : 0, src, dst, d, +residual, +!!name, bias(name), stride);
@@ -343,7 +392,7 @@ async function createModel(ex, device, files, tensors, progress, check) {
   let position = 0;
   // The final normalized row feeds either the tied text head or depth
   // projection. The audio encoder's projected rows bypass token lookup.
-  async function forward(input, rows, next) {
+  async function forward(input, rows, next, signal) {
     if (input) {
       const frame = input instanceof Float32Array;
       queue.writeBuffer(state, ids*4, frame ? input : Float32Array.from(input));
@@ -354,18 +403,19 @@ async function createModel(ex, device, files, tensors, progress, check) {
       }
     }
     trunk(LANG, 24, 2048, rows, position, CTX);
-    position += rows;
     const hidden = tmp + (rows-1)*2048;
+    let token;
     if (next === 'text') {
       linear('token_embd', hidden, logits, 1);
       cmd('best', [500], logits,256,scores,indices,0);
       cmd('best', [1], scores,500,best+1,best,indices);
-      return (await submit(best,1))[0];
+      token = (await submit(signal,best,1))[0];
+    } else {
+      if (next === 'audio') linear(DEPTH+'proj_in', hidden, projected, 1);
+      await submit(signal);
     }
-    if (next === 'audio') {
-      linear(DEPTH+'proj_in', hidden, projected, 1);
-    }
-    await submit();
+    position += rows;
+    return token;
   }
 
   // One reusable wasm staging area for PCM, mel features or STFT rows.
@@ -410,20 +460,23 @@ async function createModel(ex, device, files, tensors, progress, check) {
       linear('mm.a.mlp.1', x, u, n);
       cmd('gelu', [n*16], u);
       linear('mm.a.mlp.3', u, x, n);
-      await forward(null, n, null);
+      await forward(null, n, null, signal);
       at += n;
       if (!final) {
         const drop = (rows-1)*STRIDE;
         pcm.copyWithin(0, drop, len);
         len -= drop;
       }
-      await queue.onSubmittedWorkDone();
-      check();
+      if (!android) {
+        await queue.onSubmittedWorkDone();
+        check();
+      }
     }
     async function feed(part) {
       signal?.throwIfAborted();
       for (let i = 0; i < part.length;) {
-        const n = Math.min(part.length-i, pcm.length-len);
+        const capacity = android ? (INPUT_ROWS + (at ? 1 : 0))*STRIDE + LOOKAHEAD : pcm.length;
+        const n = Math.min(part.length-i, capacity-len);
         pcm.set(part.subarray(i,i+n),len);
         len += n;
         i += n;
@@ -440,7 +493,7 @@ async function createModel(ex, device, files, tensors, progress, check) {
 
   // MaskGIT. Reveal four randomly chosen codebooks on each of three
   // passes. Each slot has its own tied embedding/head and penalty history.
-  async function frame(history) {
+  async function frame(history, signal) {
     const order = Array.from({length:12}, (_,i) => i);
     for (let i = 11; i > 0; i--) {
       const j = Math.floor(Math.random()*(i+1));
@@ -455,7 +508,7 @@ async function createModel(ex, device, files, tensors, progress, check) {
       trunk(DEPTH, 3, 1024, 12, 0, 0);
       norm(DEPTH+'head_norm', tmp, x, 1024, 12, false, 1024);
       linear(DEPTH+'embd', x, logits, 12, true);
-      const all = await submit(logits,12*2017);
+      const all = await submit(signal,logits,12*2017);
       for (let j = at; j < at+4; j++) {
         const i = order[j];
         const code = draw(all.subarray(i*2017,(i+1)*2017), history[i]);
@@ -467,7 +520,7 @@ async function createModel(ex, device, files, tensors, progress, check) {
     return result;
   }
 
-  async function speak(frames, offset, finish, onAudio) {
+  async function speak(frames, offset, finish, onAudio, signal) {
     const n = frames.length/12;
     if (!n && !offset) return;
     const count = n*6;
@@ -481,7 +534,7 @@ async function createModel(ex, device, files, tensors, progress, check) {
       cmd('upsample', [4,count], u,x);
       trunk(WAVE, 8, 512, count, offset*6, 30);
       linear(WAVE+'out_proj', tmp, u, count);
-      const spec = await submit(u,count*1282);
+      const spec = await submit(signal,u,count*1282);
       floats(0,spec.length).set(spec);
     }
     const written = ex.synthesize(scratch, count, offset === 0, finish, scratch+PCM_WINDOW*4);
@@ -495,10 +548,10 @@ async function createModel(ex, device, files, tensors, progress, check) {
   const assistant = encode('<|im_end|>\n<|im_start|>assistant\n<|mixed_start|>', true);
   async function prefill(tokens, next, signal) {
     let token;
-    for (let at = 0; at < tokens.length; at += CHUNK) {
+    for (let at = 0; at < tokens.length; at += INPUT_ROWS) {
       signal?.throwIfAborted();
-      const chunk = tokens.slice(at, at+CHUNK);
-      token = await forward(chunk, chunk.length, at+CHUNK >= tokens.length ? next : null);
+      const chunk = tokens.slice(at, at+INPUT_ROWS);
+      token = await forward(chunk, chunk.length, at+INPUT_ROWS >= tokens.length ? next : null, signal);
     }
     return token;
   }
@@ -538,10 +591,10 @@ async function createModel(ex, device, files, tensors, progress, check) {
       signal?.throwIfAborted();
       let row;
       if (speaking) {
-        row = await frame(history);
+        row = await frame(history, signal);
         signal?.throwIfAborted();
         if (row[0] === AUDIO_EOS) {
-          await forward(row, 1, null);
+          await forward(row, 1, null, signal);
           break;
         }
         frames.push(...row);
@@ -561,18 +614,18 @@ async function createModel(ex, device, files, tensors, progress, check) {
         speaking = !speaking;
         left = speaking ? 12 : 6;
       }
-      token = await forward(row, 1, speaking ? 'audio' : 'text');
+      token = await forward(row, 1, speaking ? 'audio' : 'text', signal);
       if (row instanceof Float32Array) {
         marks.push({ at: position, chars });
         if (frames.length === CODEC_CHUNK*12) {
-          await speak(frames, spoken, false, onAudio);
+          await speak(frames, spoken, false, onAudio, signal);
           spoken += CODEC_CHUNK;
         }
       }
     }
     signal?.throwIfAborted();
     onText(decoder.decode());
-    await speak(frames, spoken, true, onAudio);
+    await speak(frames, spoken, true, onAudio, signal);
     check();
     return { truncated: slot === MAX_SLOTS };
   }
