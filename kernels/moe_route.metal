@@ -24,7 +24,10 @@ kernel void moe_route(const device float *logits [[buffer(0)]], device Pick *pic
     threadgroup uint sg_id[8 * PICKS];
     threadgroup float part[8];
 
-    float v = l[tid];
+    // A NaN logit never equals the simdgroup max, so a simdgroup with fewer than PICKS finite logits would leave a
+    // round with no winner and its sg_val / sg_id slot unwritten. fmax counts a NaN as -inf (the device runs
+    // MTLMathModeSafe, so fmax honours NaN); any other logit is unchanged.
+    float v = fmax(l[tid], -INFINITY);
     for (uint k = 0; k < PICKS; k++) {
         const float mx = simd_max(v);
         const uint win = simd_min(v == mx ? lane : 32u);
