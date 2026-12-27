@@ -3,3 +3,5 @@
 /.zig-toolchain
 .DS_Store
 /web/mote.wasm
+__pycache__/
+*.pyc
