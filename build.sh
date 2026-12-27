@@ -1,6 +1,7 @@
 #!/bin/sh
 # One command, no build.zig. `./build.sh` builds ./mote in Debug (0:01, the dev loop: the work is on the GPU),
-# `./build.sh release` in ReleaseFast (benchmarks), `./build.sh test` builds and runs tests/quants.zig.
+# `./build.sh release` in ReleaseFast (benchmarks), `./build.sh test` builds and runs tests/quants.zig and
+# (Metal) tests/chunk.zig.
 # It builds with the pinned Zig below, downloaded once into .zig-toolchain/ (mlx-serve's scripts/fetch-zig.sh).
 set -e
 cd "$(dirname "$0")"
@@ -12,12 +13,14 @@ case "$(uname -sm)" in
     ZIG_SHA256=75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
     # Metal and the system image decoder.
     LINK="-lobjc -framework Metal -framework IOKit -framework Foundation -framework CoreGraphics -framework ImageIO"
+    TESTS="quants chunk"
     ;;
 "Linux x86_64")
     ASSET="zig-x86_64-linux-$ZIG_VERSION"
     ZIG_SHA256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
     # CUDA (libcuda and libnvrtc) is opened at run time: nothing to link.
     LINK=""
+    TESTS=quants
     ;;
 *)
     echo "mote builds on Apple Silicon Macs (Metal) and x86-64 Linux (CUDA)" >&2
@@ -45,7 +48,9 @@ if [ "$1" = wasm ]; then
     exit 0
 fi
 if [ "$1" = test ]; then
-    MOTE_KERNELS="$PWD/kernels" "$ZIG" test --dep mote -Mroot=tests/quants.zig -Mmote=src/main.zig $FLAGS
+    for t in $TESTS; do
+        MOTE_KERNELS="$PWD/kernels" "$ZIG" test --dep mote -Mroot=tests/$t.zig -Mmote=src/main.zig $FLAGS
+    done
 else
     "$ZIG" build-exe src/main.zig $FLAGS -femit-bin=mote
 fi

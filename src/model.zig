@@ -856,6 +856,13 @@ pub const Model = struct {
         prefix: []const u8 = "",
 
         fn add(b: *Builder, name: []const u8, launch: kernels.Launch, binds: []const Bind) !void {
+            // Metal drops a dispatch of more threads a threadgroup than the pipeline allows, without an error.
+            const threads = launch.group[0] * launch.group[1] * launch.group[2];
+            const most = launch.pipeline.maxThreads();
+            if (threads > most) {
+                os.print("kernel {s}: a threadgroup of {d} threads, and this GPU runs it with at most {d}\n", .{ name, threads, most });
+                return error.ThreadgroupTooLarge;
+            }
             try b.steps.append(b.md.gpa, .{ .name = name, .launch = launch, .binds = try b.md.gpa.dupe(Bind, binds) });
             b.quant = null;
         }
@@ -882,7 +889,6 @@ pub const Model = struct {
         /// per row.
         fn kernel(b: *Builder, comptime file: []const u8, macros: []const Macro, groups: [3]usize, group: [3]usize, binds: []const Bind) !void {
             const p = try b.md.ker.get(file, macros);
-            std.debug.assert(group[0] * group[1] * group[2] <= p.maxThreads());
             const axis = std.mem.indexOfScalar(usize, &groups, 0);
             var g = groups;
             if (axis) |a| g[a] = b.m;

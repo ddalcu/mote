@@ -152,7 +152,7 @@ Measured with `llmprobe@0.6.18` (`--ctx 8192 --runs 2 --rungs 0.5k,4k` for `UD-I
 ## Tests
 
 ```sh
-./build.sh test                 # every quant type on the GPU against the CPU reference
+./build.sh test                 # every quant type, and on Metal a prompt's gemm and recurrence, on the GPU against the CPU
 tests/api.sh <model.gguf>       # tokenizer, chat template, the API end to end, an agent task
 tests/model.sh <model.gguf>     # logits against mlx-serve on the same file; the vision tower against transformers
 tests/bench.sh <model.gguf>     # llmprobe's benchmark
