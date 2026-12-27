@@ -223,7 +223,8 @@ const Agent = struct {
     }
 
     /// Replaces the conversation with the model's summary of it, one user message after the system prompt: what
-    /// the next reply goes on from. Ctrl-C, or a conversation too long to summarize, leaves it as it was.
+    /// the next reply goes on from. Ctrl-C, or a conversation too long to summarize, leaves it as it was. The
+    /// conversation is saved first, in a file the summary names: neither a crash nor the summary loses any of it.
     fn compact(self: *Agent) !void {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
@@ -241,19 +242,32 @@ const Agent = struct {
             os.out("the conversation is {d} tokens, too long to summarize in the context of {d} (--ctx): start again\n", .{ ids.len, self.server.md.ctx });
             return;
         }
+        const saved = try self.handoff(a);
         say(&.{ self.dim, "compacting the conversation\n", self.plain });
         const parser = try self.generate(a, ids);
         const summary = std.mem.trim(u8, parser.content.items, " \n");
         if (interrupted.load(.monotonic) or summary.len == 0) return say(&.{ self.dim, "not compacted: the conversation is as it was\n", self.plain });
         self.messages.shrinkRetainingCapacity(self.head);
         try self.messages.appendSlice(self.gpa, ",{\"role\":\"user\",\"content\":");
-        try http.jsonString(self.gpa, &self.messages, try std.mem.concat(a, u8, &.{ summarized, summary }));
+        try http.jsonString(self.gpa, &self.messages, try std.mem.concat(a, u8, if (saved) |path|
+            &.{ summarized, summary, "\n\nThe messages it replaces, in full, as JSON: ", path }
+        else
+            &.{ summarized, summary }));
         try self.messages.append(self.gpa, '}');
         self.turns = 1;
         self.tokens = (try self.render(a, "", 0)).len;
         self.floor = self.tokens;
         tui.status(self.label());
         os.out("{s}compacted: {d:.1}k tokens to {d:.1}k{s}\n", .{ self.dim, @as(f64, @floatFromInt(before)) / 1000, @as(f64, @floatFromInt(self.tokens)) / 1000, self.plain });
+    }
+
+    /// Writes the conversation to ~/.mote/handoffs: the file's path, null if it could not be written.
+    fn handoff(self: *Agent, a: std.mem.Allocator) !?[]const u8 {
+        const home = c.getenv("HOME") orelse return null;
+        const path = try std.fmt.allocPrint(a, "{s}/.mote/handoffs/handoff-{d}.json", .{ std.mem.span(home), os.unixTime() });
+        if (!try save(a, path, try std.mem.concat(a, u8, &.{ self.messages.items, "]" }))) return null;
+        os.out("{s}conversation saved to {s}{s}\n", .{ self.dim, path, self.plain });
+        return path;
     }
 
     /// One reply of the model, printed as it comes, and its tool calls run: true when it made some, their results
