@@ -96,6 +96,8 @@ export async function cachedFiles() {
 // writes its answer and reads it aloud by speech synthesis. `pin` is
 // { text, codes } of speech in that voice, 12 codes per 80 ms. Every
 // sentence goes on from it, so that the same person reads them all.
+// `examples` are [question, answer] pairs, which every conversation starts
+// after as if they had been said.
 export async function loadLfm(files, progress = () => {}, options = {}) {
   const tensors = new Map();
   let failure;
@@ -170,7 +172,7 @@ function weightPages(tensors, cache, limit) {
   return pages;
 }
 
-async function createModel(ex, device, files, tensors, progress, { system = 'Respond with interleaved text and audio.', voice, pin, sampling }, check) {
+async function createModel(ex, device, files, tensors, progress, { system = 'Respond with interleaved text and audio.', voice, pin, sampling, examples = [] }, check) {
   const { STORAGE, COPY_DST, COPY_SRC, UNIFORM, MAP_READ } = GPUBufferUsage;
   const buffer = (size, usage) => device.createBuffer({ size, usage });
   const limit = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
@@ -197,7 +199,8 @@ async function createModel(ex, device, files, tensors, progress, { system = 'Res
   const u = reserve(CHUNK*7680), v = reserve(CHUNK*7680);
   const k = reserve(CHUNK*512), value = reserve(CHUNK*512), gate = reserve(CHUNK*32);
   const ids = reserve(CHUNK*12), logits = reserve(128000), scores = reserve(500), indices = reserve(500);
-  const best = reserve(2), projected = reserve(12*1024), codes = reserve(CODEC_CHUNK*12);
+  // `best` holds two. Four keep the rows after it aligned for `quads` in lfm3.wgsl.
+  const best = reserve(4), projected = reserve(12*1024), codes = reserve(CODEC_CHUNK*12);
   const mel = reserve(MEL_FRAMES*128);
   const convA = reserve(MEL_FRAMES/2*64*256), convB = reserve(MEL_FRAMES/4*32*256);
   const cache = new Map();
@@ -235,7 +238,7 @@ async function createModel(ex, device, files, tensors, progress, { system = 'Res
   }
   const pipes = {};
   const kernels = ['embed','norm','swiglu','conv','rope','attend','best',
-                   'slots','fsq','upsample','downsample','mixChannels','gelu'];
+                   'slots','fsq','upsample','downsample','mixChannels','gelu','q4Rows','q4Row'];
   async function compile(name, entryPoint, constants = {}) {
     pipes[name] = await device.createComputePipelineAsync({ layout, compute: { module, entryPoint, constants } });
   }
@@ -340,6 +343,13 @@ async function createModel(ex, device, files, tensors, progress, { system = 'Res
   function linear(name, src, dst, rows, heads = false) {
     const t = tensor(name + '.weight');
     const batch = !heads && (rows >= 4 || (android && rows > 1)) ? 4 : 1;
+    // Android's budget below counts the work of the other kernel.
+    if (t.type === 2 && t.n%4 === 0 && !heads && !t.parts && !android) {
+      const values = [bind(t), t.k, t.n, 0, src, dst, bias(name), 0, rows];
+      if (batch === 4) cmd('q4Rows', [ceil(t.n,32),ceil(rows,16)], ...values);
+      else cmd('q4Row', [t.n/4,rows], ...values);
+      return;
+    }
     const height = ceil(rows,batch);
     const channels = paired(t) ? 2 : 1;
     const pipeline = linearKey(t,batch);
@@ -558,11 +568,11 @@ async function createModel(ex, device, files, tensors, progress, { system = 'Res
   }
 
   const instruct = text => encode('<|startoftext|><|im_start|>system\n'+text+'<|im_end|>\n', true);
-  const instructions = instruct(system);
   const user = encode('<|im_start|>user\n', true);
   const end = encode('<|im_end|>\n', true);
   const answer = encode('<|im_end|>\n<|im_start|>assistant\n', true);
   const assistant = [...answer, ...(voice ? NO_THOUGHTS : encode('<|mixed_start|>', true))];
+  const instructions = [...instruct(system), ...examples.flatMap(([q,a]) => [...user,...encode(q),...assistant,...encode(a),...end])];
   async function prefill(tokens, next, signal, context) {
     let token;
     for (let at = 0; at < tokens.length; at += INPUT_ROWS) {

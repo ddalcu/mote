@@ -15,6 +15,7 @@ const IQ2S = 3728u;
 const IQ3S = 5776u;
 
 fn weight(i: u32) -> f32 { return bitcast<f32>(w[i]); }
+fn weight4(i: u32) -> vec4f { return vec4f(weight(i), weight(i+1), weight(i+2), weight(i+3)); }
 fn four(i: u32) -> vec4f { return vec4f(a[i], a[i+1], a[i+2], a[i+3]); }
 
 // Q4_0, Q8_0 and Q6_K blocks alternate alignment. h is a half-word offset.
@@ -117,8 +118,7 @@ fn weights(base: u32, j: u32, ty: u32) -> vec4f {
         let d = unpack2x16float(w[base+h/2+52])[h&1];
         return vec4f(vec4i(unpack4xU8(q)) - 32) * (d*f32(sc));
     }
-    let at = base+j;
-    return vec4f(weight(at),weight(at+1),weight(at+2),weight(at+3));
+    return weight4(base+j);
 }
 
 // Reuse each weight across four rows for prompt chunks, encoder frames,
@@ -172,6 +172,82 @@ fn linear(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_index) lane
     if (paired && r+1 < n) { writeLinear(second, lane, dst, n, r+1, row); }
 }
 
+// The same buffer as `a`, in fours. An entry point can use only one of the
+// two. A thread must write whole vectors: writing one component may touch
+// the others.
+@group(0) @binding(1) var<storage,read_write> quads: array<vec4f>;
+
+// Block i of a Q4_0 matrix, 18 bytes: a half float, then 32 nibbles. Every
+// second block starts in the middle of a word.
+fn q4Block(base: u32, i: u32) -> array<vec4f,8> {
+    let at = base + i*9/2;
+    let first = w[at];
+    var q = vec4u(w[at+1], w[at+2], w[at+3], w[at+4]);
+    var d = first >> 16;
+    if ((i & 1) == 0) {
+        d = first;
+        q = (vec4u(first, q.xyz) >> vec4u(16)) | (q << vec4u(16));
+    }
+    let scale = unpack2x16float(d).x;
+    var out: array<vec4f,8>;
+    for (var j = 0u; j < 4; j++) {
+        out[j] = (vec4f(unpack4xU8(q[j] & 0x0f0f0f0f)) - 8) * scale;
+        out[j+4] = (vec4f(unpack4xU8((q[j] >> 4) & 0x0f0f0f0f)) - 8) * scale;
+    }
+    return out;
+}
+
+fn q4Bias(r: u32) -> vec4f {
+    if (p.y.z == 0) { return vec4f(0); }
+    return weight4(p.y.z + r);
+}
+
+// `linear` for Q4_0 with n divisible by four. A workgroup unpacks the
+// weights of 32 outputs once for 16 rows, and each thread multiplies four
+// outputs by four rows.
+var<workgroup> tile: array<array<vec4f,8>,32>;
+@compute @workgroup_size(8,4)
+fn q4Rows(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_id) l: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let k = p.x.y;
+    let n = p.x.z;
+    let first = g.x*32;
+    let row = g.y*16 + l.y*4;
+    let src = (p.y.x + row*k)/4;
+    let o = l.x*4;
+    var sums: array<vec4f,4>;
+    for (var b = 0u; b < k/32; b++) {
+        if (first+lane < n) { tile[lane] = q4Block(p.x.x, (first+lane)*(k/32)+b); }
+        workgroupBarrier();
+        for (var j = 0u; j < 8; j++) {
+            let m = mat4x4f(tile[o][j], tile[o+1][j], tile[o+2][j], tile[o+3][j]);
+            for (var i = 0u; i < 4; i++) { sums[i] += quads[src + i*(k/4) + b*8 + j] * m; }
+        }
+        workgroupBarrier();
+    }
+    let r = first + o;
+    if (r >= n) { return; }
+    for (var i = 0u; i < 4 && row+i < p.z.x; i++) {
+        quads[(p.y.y + (row+i)*n + r)/4] = sums[i] + q4Bias(r);
+    }
+}
+
+// The same for up to three rows, where reading the weights takes longest.
+@compute @workgroup_size(32)
+fn q4Row(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let k = p.x.y;
+    let r = g.x*4;
+    let src = (p.y.x + g.y*k)/4;
+    var sums = vec4f(0);
+    for (var b = lane; b < k/32; b += 32) {
+        for (var o = 0u; o < 4; o++) {
+            let q = q4Block(p.x.x, (r+o)*(k/32)+b);
+            for (var j = 0u; j < 8; j++) { sums[o] += dot(q[j], quads[src + b*8 + j]); }
+        }
+    }
+    let total = sum4(sums, lane);
+    if (lane == 0) { quads[(p.y.y + g.y*p.x.z + r)/4] = total + q4Bias(r); }
+}
+
 // Text or speech input: one tied embedding, or the sum over 12 codebooks.
 @compute @workgroup_size(128)
 fn embed(@builtin(global_invocation_id) g: vec3u) {
@@ -192,25 +268,25 @@ fn embed(@builtin(global_invocation_id) g: vec3u) {
 @compute @workgroup_size(32)
 fn norm(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_index) lane: u32) {
     let d = p.x.w;
-    let src = p.x.y + g.x*d;
-    let dst = p.x.z + g.x*d;
+    let src = (p.x.y + g.x*d)/4;
+    let dst = (p.x.z + g.x*d)/4;
     var mean = 0.0;
     if (p.y.z != 0) {
-        for (var j = lane; j < d; j += 32) { mean += a[src+j]; }
+        for (var j = lane; j < d/4; j += 32) { mean += dot(quads[src+j], vec4f(1)); }
         mean = sum32(mean, lane) / f32(d);
     }
     var ss = 0.0;
-    for (var j = lane; j < d; j += 32) {
-        let v = a[src+j] - mean;
-        ss += v*v;
+    for (var j = lane; j < d/4; j += 32) {
+        let v = quads[src+j] - mean;
+        ss += dot(v,v);
     }
     let inv = inverseSqrt(sum32(ss, lane)/f32(d) + 1e-5);
-    for (var j = lane; j < d; j += 32) {
-        var v = a[src+j] - mean;
-        if (p.y.y != 0) { v *= inv * weight(p.x.x + g.x*p.y.w + j); }
-        if (p.y.z != 0) { v += weight(p.y.z+j); }
-        if (p.y.x != 0) { v += a[dst+j]; }
-        a[dst+j] = v;
+    for (var j = lane; j < d/4; j += 32) {
+        var v = quads[src+j] - mean;
+        if (p.y.y != 0) { v *= inv * weight4(p.x.x + g.x*p.y.w + 4*j); }
+        if (p.y.z != 0) { v += weight4(p.y.z + 4*j); }
+        if (p.y.x != 0) { v += quads[dst+j]; }
+        quads[dst+j] = v;
     }
 }
 
