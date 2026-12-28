@@ -178,7 +178,7 @@ fn embed(@builtin(global_invocation_id) g: vec3u) {
     let j = 4*g.x;
     var v = vec4f(0);
     for (var b = 0u; b < p.x.w; b++) {
-        let token = u32(a[p.x.y + g.y + b]);
+        let token = u32(a[p.x.y + g.y*p.x.w + b]);
         // Only the vocabulary page containing this token writes its row.
         if (token < p.y.y || token >= p.y.y+p.y.z) { return; }
         v += weights(p.x.x, (token-p.y.y + b*2017)*2048 + j, p.y.x);

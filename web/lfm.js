@@ -12,11 +12,17 @@ const MAX_GROUPS = 4096, MAX_DISPATCHES = 16;
 // Keep a reply's worth of extra rows so rewinding unplayed speech
 // leaves the entire preceding attention and convolution window intact.
 const KV_ROWS = CTX + MAX_SLOTS + CHUNK;
+// A pinned voice, the sentence it reads aloud and up to MAX_SLOTS of speech.
+const READ_ROWS = 1024;
+// To its closing mark, but not that of an abbreviation, and not too short
+// to be read well. Without a mark it is cut when it gets long.
+const SENTENCE = /^.{12,}?(?<!\b(?:Mr|Mrs|Ms|Dr|St|Jr|vs|[A-Z]))[.!?…]["”’)]*(?=\s)|^.{250,}?(?=\s)/s;
 const STRIDE = 1280, LOOKAHEAD = 400-160;
 const PCM_WINDOW = CHUNK*STRIDE + LOOKAHEAD;
 const MEL_FRAMES = CHUNK*8;
 const LANG = '', ENC = 'a.', DEPTH = 'a.gen.code.', WAVE = 'a.gen.wav.tfm.';
-const EOS = 124900, TEXT_END = 125014, AUDIO_EOS = 2016;
+const FIRST_CONTROL = 124893, EOS = 124900, TEXT_END = 125014, AUDIO_EOS = 2016;
+const NO_THOUGHTS = [124901,124902]; // <think></think>, a direct answer
 const ceil = (n, d) => Math.ceil(n / d);
 
 const liquid = { author: 'LiquidAI', revision: '16545e15b5d3a32fb419bc7a35a5874eff7ff830' };
@@ -85,7 +91,12 @@ export async function cachedFiles() {
   return null;
 }
 
-export async function loadLfm(files, progress = () => {}) {
+// By default the model answers in interleaved text and speech, in the
+// female voice it converses with. With `voice` ('male' or 'female') it
+// writes its answer and reads it aloud by speech synthesis. `pin` is
+// { text, codes } of speech in that voice, 12 codes per 80 ms. Every
+// sentence goes on from it, so that the same person reads them all.
+export async function loadLfm(files, progress = () => {}, options = {}) {
   const tensors = new Map();
   let failure;
   const log = msg => { failure = new Error(msg); };
@@ -98,7 +109,7 @@ export async function loadLfm(files, progress = () => {}) {
   try {
     if (!ex.loadLfm()) throw failure || new Error('Could not open LFM3-Audio');
     device.lost.then(info => log('WebGPU device lost. ' + info.message));
-    return await createModel(ex, device, files, tensors, progress, () => { if (failure) throw failure; });
+    return await createModel(ex, device, files, tensors, progress, options, () => { if (failure) throw failure; });
   } catch (err) {
     device.destroy();
     throw err;
@@ -135,17 +146,17 @@ function weightPages(tensors, cache, limit) {
   let page;
   for (const [key,unit] of units) {
     const bytes = unit.reduce((n,t) => n+t.size, 0);
-    const history = cache.get(key);
-    const extra = history?.words || 0;
+    const histories = cache.get(key) || [];
+    const extra = histories.reduce((n,h) => n+h.words, 0);
     if (bytes+4 > limit || extra*4 > limit) throw new Error(key+' exceeds the GPU limit of '+Math.floor(limit/1048576)+' MiB');
     if (!page || page.size+bytes > limit || (page.words+extra)*4 > limit) {
       // Offset zero is the shader sentinel for an absent bias.
       page = { size: 4, words: 0, runs: [] };
       pages.push(page);
     }
-    if (history) {
-      history.offset = page.words;
-      page.words += extra;
+    for (const h of histories) {
+      h.offset = page.words;
+      page.words += h.words;
     }
     for (const t of unit) {
       t.page = page;
@@ -159,7 +170,7 @@ function weightPages(tensors, cache, limit) {
   return pages;
 }
 
-async function createModel(ex, device, files, tensors, progress, check) {
+async function createModel(ex, device, files, tensors, progress, { system = 'Respond with interleaved text and audio.', voice, pin, sampling }, check) {
   const { STORAGE, COPY_DST, COPY_SRC, UNIFORM, MAP_READ } = GPUBufferUsage;
   const buffer = (size, usage) => device.createBuffer({ size, usage });
   const limit = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
@@ -185,7 +196,7 @@ async function createModel(ex, device, files, tensors, progress, check) {
   const x = reserve(CHUNK*2048), tmp = reserve(CHUNK*2048), y = reserve(CHUNK*2048);
   const u = reserve(CHUNK*7680), v = reserve(CHUNK*7680);
   const k = reserve(CHUNK*512), value = reserve(CHUNK*512), gate = reserve(CHUNK*32);
-  const ids = reserve(CHUNK), logits = reserve(128000), scores = reserve(500), indices = reserve(500);
+  const ids = reserve(CHUNK*12), logits = reserve(128000), scores = reserve(500), indices = reserve(500);
   const best = reserve(2), projected = reserve(12*1024), codes = reserve(CODEC_CHUNK*12);
   const mel = reserve(MEL_FRAMES*128);
   const convA = reserve(MEL_FRAMES/2*64*256), convB = reserve(MEL_FRAMES/4*32*256);
@@ -196,8 +207,9 @@ async function createModel(ex, device, files, tensors, progress, check) {
       const attn = tensors.get(b + 'attn_k.weight');
       const conv = tensors.get(b + (prefix ? 'conv_dw' : 'shortconv.conv') + '.weight');
       const window = prefix === LANG && i%4 === 0 ? 256+MAX_SLOTS+CHUNK : capacity;
-      const rows = attn ? window : conv.k + (prefix === LANG ? MAX_SLOTS : 0);
-      cache.set(b, { words: rows * (attn ? attn.n*2 : conv.n), rows });
+      const rows = [attn ? window : conv.k + (prefix === LANG ? MAX_SLOTS : 0)];
+      if (voice && prefix === LANG) rows.push(attn ? Math.min(window,READ_ROWS) : conv.k);
+      cache.set(b, rows.map(n => ({ words: n * (attn ? attn.n*2 : conv.n), rows: n })));
     }
   }
   const pages = weightPages(tensors, cache, limit);
@@ -353,11 +365,11 @@ async function createModel(ex, device, files, tensors, progress, check) {
 
   // Full/sliding language attention, causal audio encoder/codec and
   // bidirectional depth attention use the same operators.
-  function trunk(prefix, layers, d, rows, pos, window) {
+  function trunk(prefix, layers, d, rows, pos, window, context = 0) {
     const lang = prefix === LANG;
     for (let i = 0; i < layers; i++) {
       const b = prefix + 'blk.' + i + '.';
-      const memory = cache.get(b);
+      const memory = cache.get(b)[context];
       norm(b + (lang ? 'attn_norm' : 'ln1'), x, tmp, d, rows);
       if (tensors.has(b + 'attn_q.weight')) {
         const hd = tensor(b + 'attn_q_norm.weight').k;
@@ -389,10 +401,11 @@ async function createModel(ex, device, files, tensors, progress, check) {
     norm(prefix + (prefix === ENC ? 'post_ln' : 'output_norm'), x, tmp, d, rows);
   }
 
-  let position = 0;
+  // The conversation, and the sentence being read aloud.
+  const chat = { id: 0, position: 0 }, reader = { id: 1, position: 0 };
   // The final normalized row feeds either the tied text head or depth
   // projection. The audio encoder's projected rows bypass token lookup.
-  async function forward(input, rows, next, signal) {
+  async function forward(input, rows, next, signal, context = chat) {
     if (input) {
       const frame = input instanceof Float32Array;
       queue.writeBuffer(state, ids*4, frame ? input : Float32Array.from(input));
@@ -402,7 +415,7 @@ async function createModel(ex, device, files, tensors, progress, check) {
         cmd('embed', [4,rows], bind(part),ids,x,frame ? 12 : 1,table.type,part.first || 0,part.n);
       }
     }
-    trunk(LANG, 24, 2048, rows, position, CTX);
+    trunk(LANG, 24, 2048, rows, context.position, CTX, context.id);
     const hidden = tmp + (rows-1)*2048;
     let token;
     if (next === 'text') {
@@ -414,7 +427,7 @@ async function createModel(ex, device, files, tensors, progress, check) {
       if (next === 'audio') linear(DEPTH+'proj_in', hidden, projected, 1);
       await submit(signal);
     }
-    position += rows;
+    context.position += rows;
     return token;
   }
 
@@ -493,7 +506,7 @@ async function createModel(ex, device, files, tensors, progress, check) {
 
   // MaskGIT. Reveal four randomly chosen codebooks on each of three
   // passes. Each slot has its own tied embedding/head and penalty history.
-  async function frame(history, signal) {
+  async function frame(history, signal, first = false) {
     const order = Array.from({length:12}, (_,i) => i);
     for (let i = 11; i > 0; i--) {
       const j = Math.floor(Math.random()*(i+1));
@@ -511,12 +524,14 @@ async function createModel(ex, device, files, tensors, progress, check) {
       const all = await submit(signal,logits,12*2017);
       for (let j = at; j < at+4; j++) {
         const i = order[j];
-        const code = draw(all.subarray(i*2017,(i+1)*2017), history[i]);
+        const head = all.subarray(i*2017,(i+1)*2017);
+        if (first) head[AUDIO_EOS] = -Infinity;
+        const code = draw(head, history[i], sampling);
         if (code === AUDIO_EOS) return result.fill(AUDIO_EOS);
-        history[i][code] = 1;
         result[i] = code;
       }
     }
+    history.add(result);
     return result;
   }
 
@@ -542,16 +557,18 @@ async function createModel(ex, device, files, tensors, progress, check) {
     frames.length = 0;
   }
 
-  const system = encode('<|startoftext|><|im_start|>system\nRespond with interleaved text and audio.<|im_end|>\n', true);
+  const instruct = text => encode('<|startoftext|><|im_start|>system\n'+text+'<|im_end|>\n', true);
+  const instructions = instruct(system);
   const user = encode('<|im_start|>user\n', true);
   const end = encode('<|im_end|>\n', true);
-  const assistant = encode('<|im_end|>\n<|im_start|>assistant\n<|mixed_start|>', true);
-  async function prefill(tokens, next, signal) {
+  const answer = encode('<|im_end|>\n<|im_start|>assistant\n', true);
+  const assistant = [...answer, ...(voice ? NO_THOUGHTS : encode('<|mixed_start|>', true))];
+  async function prefill(tokens, next, signal, context) {
     let token;
     for (let at = 0; at < tokens.length; at += INPUT_ROWS) {
       signal?.throwIfAborted();
       const chunk = tokens.slice(at, at+INPUT_ROWS);
-      token = await forward(chunk, chunk.length, at+INPUT_ROWS >= tokens.length ? next : null, signal);
+      token = await forward(chunk, chunk.length, at+INPUT_ROWS >= tokens.length ? next : null, signal, context);
     }
     return token;
   }
@@ -565,25 +582,94 @@ async function createModel(ex, device, files, tensors, progress, check) {
     if (!mark) return 0;
     // Hanging up during a long user utterance can exceed our rewind
     // window. Keep that input and close it at the next turn boundary.
-    if (position-mark.at <= MAX_SLOTS) position = mark.at;
+    if (chat.position-mark.at <= MAX_SLOTS) chat.position = mark.at;
     return mark.chars;
+  }
+
+  const tokenBytes = token => new Uint8Array(ex.memory.buffer, ex.tokenBytes(token), ex.tokenLen(token));
+
+  const synthesis = voice && [...instruct(`Perform TTS in American English using a ${voice} voice.`), ...user, ...(pin ? encode(pin.text) : [])];
+  const speech = [...answer, ...encode('<|audio_start|>', true)];
+  // Speech synthesis needs a context of its own with nothing but the text to
+  // read. After earlier turns it repeats them or loses the words.
+  async function startReading(sentence, signal) {
+    reader.position = 0;
+    await prefill([...synthesis, ...encode(pin ? ' '+sentence : sentence), ...speech], pin ? null : 'audio', signal, reader);
+    const codes = pin ? Float32Array.from(pin.codes) : [];
+    for (let at = 0; at < codes.length; at += INPUT_ROWS*12) {
+      const rows = codes.subarray(at, at+INPUT_ROWS*12);
+      await forward(rows, rows.length/12, at+INPUT_ROWS*12 >= codes.length ? 'audio' : null, signal, reader);
+    }
+  }
+
+  // Reads each sentence as soon as it is written. Writing goes on between
+  // the speech frames, one token each.
+  async function readAloud(token, onText, onAudio, signal) {
+    const decoder = new TextDecoder();
+    const written = [marks[0]]; // where each token ends in the context and in the text
+    let text = '', done = false;
+    async function write() {
+      done = token >= FIRST_CONTROL || written.length > MAX_SLOTS;
+      const piece = done ? decoder.decode() : decoder.decode(tokenBytes(token), { stream: true });
+      text += piece;
+      onText(piece);
+      if (done) return;
+      token = await forward([token], 1, 'text', signal);
+      written.push({ at: chat.position, chars: text.length });
+    }
+    const heard = chars => written.findLast(w => w.chars <= chars);
+    let truncated = false;
+    for (let from = 0, to; ; from = to) {
+      let sentence;
+      while (!(sentence = text.slice(from).match(SENTENCE)?.[0]) && !done) await write();
+      sentence ??= text.slice(from);
+      to = from + sentence.length;
+      if (!/[\p{L}\p{N}]/u.test(sentence)) {
+        if (to === text.length && done) break;
+        continue;
+      }
+      await startReading(sentence.trim(), signal);
+      const history = createHistory(sampling), frames = [], start = marks.length;
+      let n = 0, spoken = 0;
+      for (; n < MAX_SLOTS; n++) {
+        const row = await frame(history, signal, n === 0);
+        signal?.throwIfAborted();
+        if (row[0] === AUDIO_EOS) break;
+        frames.push(...row);
+        // About 15 characters a second, until the sentence has its real length.
+        marks.push(heard(Math.min(to, from + 1.2*(n+1))));
+        await forward(row, 1, 'audio', signal, reader);
+        if (frames.length === CODEC_CHUNK*12) {
+          await speak(frames, spoken, false, onAudio, signal);
+          spoken += CODEC_CHUNK;
+        }
+        if (!done) await write();
+      }
+      truncated ||= n === MAX_SLOTS;
+      for (let i = 0; i < n; i++) marks[start+i] = heard(from + (to-from)*(i+1)/n);
+      await speak(frames, spoken, true, onAudio, signal);
+      signal?.throwIfAborted();
+    }
+    check();
+    return { truncated: truncated || token < FIRST_CONTROL };
   }
 
   async function reply(input, { onText, onAudio, signal }) {
     marks.length = 0;
-    marks.push({ at: position, chars: 0 });
+    marks.push({ at: chat.position, chars: 0 });
     const audio = typeof input !== 'string';
-    const prefix = [...(position ? end : system), ...user];
+    const prefix = [...(chat.position ? end : instructions), ...user];
     if (!audio) prefix.push(...encode(input));
     if (audio) {
       await prefill(prefix, null, signal);
       await listen(input, signal);
     }
     let token = await prefill(audio ? assistant : [...prefix,...assistant], 'text', signal);
-    marks[0].at = position;
+    marks[0].at = chat.position;
+    if (voice) return readAloud(token, onText, onAudio, signal);
     let chars = 0;
     const decoder = new TextDecoder();
-    const history = Array.from({length:12}, () => new Uint8Array(2017));
+    const history = createHistory(sampling);
     const frames = [];
     let spoken = 0, textDone = false, speaking = false, left = 6;
     let slot = 0;
@@ -603,8 +689,7 @@ async function createModel(ex, device, files, tensors, progress, check) {
         if (token === TEXT_END) {
           textDone = speaking = true;
         } else {
-          const bytes = new Uint8Array(ex.memory.buffer, ex.tokenBytes(token), ex.tokenLen(token));
-          const piece = decoder.decode(bytes, { stream: true });
+          const piece = decoder.decode(tokenBytes(token), { stream: true });
           chars += piece.length;
           onText(piece);
         }
@@ -616,7 +701,7 @@ async function createModel(ex, device, files, tensors, progress, check) {
       }
       token = await forward(row, 1, speaking ? 'audio' : 'text', signal);
       if (row instanceof Float32Array) {
-        marks.push({ at: position, chars });
+        marks.push({ at: chat.position, chars });
         if (frames.length === CODEC_CHUNK*12) {
           await speak(frames, spoken, false, onAudio, signal);
           spoken += CODEC_CHUNK;
@@ -629,19 +714,31 @@ async function createModel(ex, device, files, tensors, progress, check) {
     check();
     return { truncated: slot === MAX_SLOTS };
   }
-  return { reply, interrupt, reset() { position = 0; marks.length = 0; }, close() { device.destroy(); } };
+  return { reply, interrupt, reset() { chat.position = 0; marks.length = 0; }, close() { device.destroy(); } };
 }
 
-// Temperature 1, repetition penalty 1.1, top 128. Partition the logits
-// once instead of sorting the vocabulary for each of 12 codebooks.
-function draw(logits, seen) {
+// How often each codebook used each code in the last `window` frames.
+function createHistory({ window = CTX } = {}) {
+  const counts = Array.from({length:12}, () => new Uint16Array(2017));
+  const rows = [];
+  counts.add = row => {
+    row.forEach((code,i) => counts[i][code]++);
+    if (rows.push(row) > window) rows.shift().forEach((code,i) => counts[i][code]--);
+  };
+  return counts;
+}
+
+// Partition the logits once instead of sorting the vocabulary for each of
+// 12 codebooks. `top` 0 keeps every code.
+function draw(logits, seen, { temperature = 1, top = 128, penalty = 1.1 } = {}) {
   const ids = new Uint16Array(logits.length);
   for (let i = 0; i < logits.length; i++) {
     ids[i] = i;
-    if (seen[i]) logits[i] *= logits[i] < 0 ? 1.1 : 1/1.1;
+    if (seen[i]) logits[i] *= logits[i] < 0 ? penalty : 1/penalty;
   }
+  const count = top || ids.length;
   let lo = 0, hi = ids.length-1;
-  while (lo < hi) {
+  while (top && lo < hi) {
     const pivot = logits[ids[(lo+hi)>>1]];
     let i = lo, j = hi;
     while (i <= j) {
@@ -651,15 +748,15 @@ function draw(logits, seen) {
         const tmp = ids[i]; ids[i++] = ids[j]; ids[j--] = tmp;
       }
     }
-    if (j >= 127) hi = j;
-    else if (i <= 127) lo = i;
+    if (j >= count-1) hi = j;
+    else if (i <= count-1) lo = i;
     else break;
   }
   let high = -Infinity;
-  for (let i = 0; i < 128; i++) high = Math.max(high,logits[ids[i]]);
+  for (let i = 0; i < count; i++) high = Math.max(high,logits[ids[i]]);
   let sum = 0;
-  for (let i = 0; i < 128; i++) sum += (logits[ids[i]] = Math.exp(logits[ids[i]] - high));
+  for (let i = 0; i < count; i++) sum += (logits[ids[i]] = Math.exp((logits[ids[i]] - high) / temperature));
   let r = Math.random()*sum;
-  for (let i = 0; i < 128; i++) if ((r -= logits[ids[i]]) <= 0) return ids[i];
+  for (let i = 0; i < count; i++) if ((r -= logits[ids[i]]) <= 0) return ids[i];
   throw new Error('Invalid LFM speech logits');
 }
