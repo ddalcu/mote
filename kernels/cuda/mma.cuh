@@ -41,9 +41,9 @@ __device__ __forceinline__ void mma_s8(int c[4], const uint a[2], uint b) {
 // out[BM rows][BN cols] += a[BM][K] b[BN][K]^T for a block of WARPS_M x WARPS_N warps, each over its (BM / WARPS_M) x
 // (BN / WARPS_N) part, in registers: acc[mi][ni] is the 16 x 8 piece mi, ni of the warp's part. Rows of `a` past
 // `a_rows` and of `b` past `b_rows` read the last one that exists (their sums are not to be stored). Both are `ld` halfs
-// a row, which is also the K the sums run over (a multiple of MM_KS). Two stages of
+// a row, which is also the K the sums run over (a multiple of 8 for PAD_K, else of MM_KS). Two stages of
 // `sa` [BM * MM_LD] and `sb` [BN * MM_LD] halfs a stage, copied asynchronously one K step ahead of the multiply.
-template <int BM, int BN, int WARPS_M, int WARPS_N>
+template <int BM, int BN, int WARPS_M, int WARPS_N, bool PAD_K = false>
 struct TileMul {
     static constexpr int THREADS = 32 * WARPS_M * WARPS_N;
     static constexpr int MI = BM / WARPS_M / 16;
@@ -64,19 +64,21 @@ struct TileMul {
 #pragma unroll
         for (int c = t; c < BM * MM_KS / 8; c += THREADS) {
             const int r = c / (MM_KS / 8), k = (c % (MM_KS / 8)) * 8;
-            cp_async16(sa + (s * BM + r) * MM_LD + k, a + size_t(min(r, a_rows - 1)) * ld + k0 + k);
+            if (PAD_K && k0 + k >= ld) *(uint4 *)(sa + (s * BM + r) * MM_LD + k) = make_uint4(0, 0, 0, 0);
+            else cp_async16(sa + (s * BM + r) * MM_LD + k, a + size_t(min(r, a_rows - 1)) * ld + k0 + k);
         }
 #pragma unroll
         for (int c = t; c < BN * MM_KS / 8; c += THREADS) {
             const int r = c / (MM_KS / 8), k = (c % (MM_KS / 8)) * 8;
-            cp_async16(sb + (s * BN + r) * MM_LD + k, b + size_t(min(r, b_rows - 1)) * ld + k0 + k);
+            if (PAD_K && k0 + k >= ld) *(uint4 *)(sb + (s * BN + r) * MM_LD + k) = make_uint4(0, 0, 0, 0);
+            else cp_async16(sb + (s * BN + r) * MM_LD + k, b + size_t(min(r, b_rows - 1)) * ld + k0 + k);
         }
     }
 
     __device__ void run(half *sa, half *sb, const half *a, int a_rows, const half *b, int b_rows, int ld) {
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
         const int wm = (warp / WARPS_N) * (BM / WARPS_M), wn = (warp % WARPS_N) * (BN / WARPS_N);
-        const int steps = ld / MM_KS;
+        const int steps = (ld + (PAD_K ? MM_KS - 1 : 0)) / MM_KS;
         load(sa, sb, a, a_rows, b, b_rows, ld, 0, 0);
         cp_async_commit();
         for (int kt = 0; kt < steps; kt++) {

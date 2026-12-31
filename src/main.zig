@@ -13,7 +13,7 @@ pub const api = @import("api.zig");
 pub const model = @import("model.zig");
 pub const state = @import("state.zig");
 pub const sample = @import("sample.zig");
-pub const vision = if (metal.is_cuda) @import("vision_none.zig") else @import("vision.zig");
+pub const vision = @import("vision.zig");
 const agent = @import("agent.zig");
 const models = @import("models.zig");
 const tui = @import("tui.zig");
@@ -146,13 +146,15 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mt
     // The tower and the conversations kept (the agent's one, or one a slot of the API's) take memory the context
     // and the chunk are fitted around.
     const tower_file = if (vision_on) mmproj orelse try findTower(gpa, path) else null;
+    const vision_mode = vision.Mode.select(mtp);
     var conversations: usize = if (port == null) 1 else @typeInfo(@FieldType(state.Cache, "slots")).array.len;
     if (metal.is_cuda) if (std.c.getenv("MOTE_CACHE_SLOTS")) |v| {
         conversations = std.math.clamp(std.fmt.parseInt(usize, std.mem.span(v), 10) catch conversations, 1, conversations);
     };
     const md = try model.Model.load(gpa, path, ctx, mtp, ple, .{
         .conversations = conversations,
-        .extra = if (tower_file) |file| os.fileSize(file) else 0,
+        .extra = if (tower_file) |file| vision_mode.bytes(os.fileSize(file)) else 0,
+        .stream_extra = if (metal.is_cuda and tower_file != null and vision_mode == .resident) vision.Mode.stream.bytes(0) else 0,
         .kv_tq_k = kv_tq_k,
         .kv_tq_v = kv_tq_v,
     });
@@ -172,7 +174,8 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mt
     // The agent's one conversation takes one slot; the API's clients may hold several.
     try server.cache.warm(md.cache_slots);
     if (tower_file) |file| {
-        if (vision.Tower.load(gpa, md.dev, &md.ker, file, md.hp.dim)) |t| {
+        const mode = if (md.stream_vision) vision.Mode.stream else vision_mode;
+        if (vision.Tower.load(gpa, md.dev, &md.ker, file, md.hp.dim, mode, md)) |t| {
             server.tower = t;
             md.image_pad = try tok.special("<|image_pad|>");
         } else |e| {
@@ -210,7 +213,7 @@ fn findTower(gpa: std.mem.Allocator, path: []const u8) !?[]const u8 {
 fn tower(gpa: std.mem.Allocator, path: []const u8, image: []const u8, to: []const u8, width: usize) !void {
     const dev = try metal.Device.init();
     var ker = try kernels.Kernels.init(gpa, dev);
-    const t = try vision.Tower.load(gpa, dev, &ker, path, width);
+    const t = try vision.Tower.load(gpa, dev, &ker, path, width, vision.Mode.select(true), null);
     const rows = try t.embed(gpa, try os.readFile(gpa, image));
     const fd = std.c.open(try gpa.dupeSentinel(u8, to, 0), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
     if (fd < 0) return error.CannotWrite;

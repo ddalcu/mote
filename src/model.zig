@@ -42,7 +42,14 @@ const min_ctx = 4096;
 
 /// What else holds GPU memory once a model has loaded: the conversations its caller keeps (a `State` each) and the
 /// caller's own buffers (the vision tower's). The context, when none is asked for, and the chunk are fitted to it.
-pub const Fit = struct { conversations: usize = 1, extra: usize = 0, kv_tq_k: u32 = 0, kv_tq_v: u32 = 0 };
+pub const Fit = struct {
+    conversations: usize = 1,
+    extra: usize = 0,
+    /// Minimum reservation when the projector is streamed from system memory.
+    stream_extra: usize = 0,
+    kv_tq_k: u32 = 0,
+    kv_tq_v: u32 = 0,
+};
 /// The most copies of the recurrent state a conversation holds (kernels/model.h `cur`): a forward of up to this many
 /// rows can be cut back to any of them, which is how drafted tokens are checked. A machine holds as many as `Model.slots`
 /// says: the copies are tens of megabytes each, a conversation's, so a small machine holds fewer.
@@ -560,6 +567,7 @@ pub const Model = struct {
     scratch: Scratch,
     /// Maximum simultaneous conversation histories, independent of MTP depth.
     cache_slots: usize = 1,
+    stream_vision: bool = false,
     /// Measured cost of an extra verified draft, in single-token forwards.
     draft_cost: ?f32 = null,
     // Very tight CUDA fits can lend output.weight to the prompt, then
@@ -676,7 +684,7 @@ pub const Model = struct {
             if (std.c.getenv("MOTE_CHUNK_ROWS")) |v| {
                 const want = std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.chunk_rows;
                 try md.fitCuda(fit, want);
-            } else if (md.head_space != null) try md.fitCuda(fit, md.chunk_rows);
+            } else if (md.head_space != null or fit.extra != 0) try md.fitCuda(fit, md.chunk_rows);
         }
         try md.allocScratch();
         if (!metal.is_web) {
@@ -809,34 +817,45 @@ pub const Model = struct {
     }
 
     /// Fit the GPU workspaces to the memory left by the actual tensor mix.
-    /// Prefer 4K or larger chunks. Keep the requested conversation count
-    /// unless the caller explicitly selected automatic cache sizing.
+    /// Prefer 4K or larger chunks. Vision defaults to automatic cache sizing
+    /// unless the caller requested a specific number of conversations.
     fn fitCuda(md: *Model, fit: Fit, want: usize) !void {
         const free_bytes = md.dev.freeMemory();
         const reserve: usize = if (md.head_space != null) 144 << 20 else 224 << 20;
-        const budget = free_bytes -| fit.extra -| reserve;
+        const policy = std.c.getenv("MOTE_CACHE_SLOTS");
+        const automatic = if (policy) |v| std.mem.eql(u8, std.mem.span(v), "auto") else fit.extra != 0;
+        // Keep the projector resident when the minimum conversation count and
+        // shortest prefill still fit. Decide before allocating the scratch plan.
+        var extra = fit.extra;
+        if (fit.stream_extra != 0 and fit.stream_extra < extra) {
+            md.chunk_rows = min_chunk_rows;
+            const states = if (automatic) State.bytes(md) else md.cache_slots * State.bytes(md);
+            if (free_bytes -| extra -| reserve -| states < try md.scratchBytes()) {
+                extra = fit.stream_extra;
+                md.stream_vision = true;
+            }
+        }
+        const budget = free_bytes -| extra -| reserve;
         const target = std.math.clamp(want / chunk_step * chunk_step, min_chunk_rows, max_chunk_rows);
-        if (std.c.getenv("MOTE_CACHE_SLOTS")) |v| {
-            if (std.mem.eql(u8, std.mem.span(v), "auto")) {
-                md.chunk_rows = @min(target, 4096);
-                const need = try md.scratchBytes();
-                while (md.cache_slots > 1 and budget -| md.cache_slots * State.bytes(md) < need)
-                    md.cache_slots -= 1;
-                md.chunk_rows = target;
-                const preferred = try md.scratchBytes();
-                if (md.cache_slots == 4 and budget -| 4 * State.bytes(md) < preferred and budget -| 3 * State.bytes(md) >= preferred)
-                    md.cache_slots = 3;
-                if (md.cache_slots == 1 and md.slots > 3 and std.c.getenv("MOTE_DRAFT_SLOTS") == null) {
-                    md.chunk_rows = @min(target, 2048);
-                    if (budget -| State.bytes(md) < try md.scratchBytes()) md.slots = 3;
-                }
+        if (automatic) {
+            md.chunk_rows = @min(target, 4096);
+            const need = try md.scratchBytes();
+            while (md.cache_slots > 1 and budget -| md.cache_slots * State.bytes(md) < need)
+                md.cache_slots -= 1;
+            md.chunk_rows = target;
+            const preferred = try md.scratchBytes();
+            if (md.cache_slots == 4 and budget -| 4 * State.bytes(md) < preferred and budget -| 3 * State.bytes(md) >= preferred)
+                md.cache_slots = 3;
+            if (md.cache_slots == 1 and md.slots > 3 and std.c.getenv("MOTE_DRAFT_SLOTS") == null) {
+                md.chunk_rows = @min(target, 2048);
+                if (budget -| State.bytes(md) < try md.scratchBytes()) md.slots = 3;
             }
         }
         const room = budget -| md.cache_slots * State.bytes(md);
         md.chunk_rows = target;
         while (md.chunk_rows > min_chunk_rows and try md.scratchBytes() > room) md.chunk_rows -= chunk_step;
         const needed = try md.scratchBytes();
-        if (needed == std.math.maxInt(usize) or needed > free_bytes -| fit.extra -| md.cache_slots * State.bytes(md))
+        if (needed == std.math.maxInt(usize) or needed > free_bytes -| extra -| md.cache_slots * State.bytes(md))
             return error.OutOfMemory;
         os.print("prefill rows {d}, cache slots {d}, draft slots {d}, scratch {d} MiB, state {d} MiB, free {d} MiB\n", .{ md.chunk_rows, md.cache_slots, md.slots, needed >> 20, State.bytes(md) >> 20, free_bytes >> 20 });
     }
@@ -1659,11 +1678,16 @@ pub const Model = struct {
         }
     }
 
+    /// A row forward can have its own streams when the classifier backs chunk scratch.
+    fn inputs(md: *Model, which: Program) *Scratch {
+        return if (md.row_scratch != null and which != .chunk and which != .chunk_small) &md.row_scratch.? else &md.scratch;
+    }
+
     /// The dispatches of `which`, built (and its kernels compiled) on first use.
     fn program(md: *Model, which: Program) ![]const Step {
         if (md.programs[@backingInt(which)]) |p| return p;
         const hp = md.hp;
-        const s = if (md.row_scratch != null and which != .chunk and which != .chunk_small) &md.row_scratch.? else &md.scratch;
+        const s = md.inputs(which);
         const tile: usize = if (metal.is_cuda and which == .chunk_small)
             kernels.MOE_CUDA_SMALL_TILE_ROWS
         else if (metal.is_cuda and which == .chunk and md.chunk_rows > 2048)
@@ -1757,6 +1781,8 @@ pub const Model = struct {
         ctl.cur = st.cur;
         @memcpy(ctl.ids[0..ids.len], ids);
         st.where.shrinkRetainingCapacity(pos);
+        const streams = &md.inputs(which).h;
+        var first_image: usize = 0;
         for (ids, 0..) |id, m| {
             const before: ?u32 = if (m > 0) ids[m - 1] else st.ids.getLastOrNull();
             const at = try md.place(before, st.where.getLastOrNull(), id);
@@ -1765,10 +1791,19 @@ pub const Model = struct {
             // A row that completes a QSA block also needs the angles of the block's first token.
             if ((pos + m) % c == c - 1) md.angles(&ctl.block_cos[m], &ctl.block_sin[m], st.where.items[pos + m + 1 - c]);
             if (!isImage(id)) continue;
+            // Upload consecutive image rows together. A chunk may begin midway through an image.
+            if (metal.is_cuda and (m == 0 or !isImage(ids[m - 1]))) {
+                try streams.ensureHost();
+                first_image = m;
+            }
             // An image's token: its row of the image in every stream, where `rows` leaves the row alone.
             const img = try md.image(id);
             const row = img.rows[((at[1] - at[0]) * img.gw + at[2] - at[0]) * hp.dim ..][0..hp.dim];
-            for (0..hp.hc) |s| @memcpy(md.scratch.h.as(f32)[(m * hp.hc + s) * hp.dim ..][0..hp.dim], row);
+            for (0..hp.hc) |s| @memcpy(streams.as(f32)[(m * hp.hc + s) * hp.dim ..][0..hp.dim], row);
+            if (metal.is_cuda and (m + 1 == ids.len or !isImage(ids[m + 1]))) {
+                const stride = hp.hc * hp.dim * @sizeOf(f32);
+                md.dev.publish(streams.*, first_image * stride, (m + 1 - first_image) * stride);
+            }
         }
         if (hp.mtp) {
             // The head's row of a token is the place of the token before it in the head's history, at the

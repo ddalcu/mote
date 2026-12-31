@@ -665,3 +665,86 @@ test "CUDA split Q6_K mix preserves the full-precision activation path" {
         if (m == 5) @memcpy(&expected, words) else try std.testing.expectEqualSlices(u32, expected[0..words.len], words);
     }
 }
+
+test "CUDA vision GEMM keeps the last 16 inputs and adds bias and residual" {
+    if (!metal.is_cuda) return error.SkipZigTest;
+    const g = try Gpu.init();
+    defer g.deinit();
+    const m = 132;
+    const k = 4304;
+    const n = 130;
+    const a = try g.buffer(m * k * 2);
+    defer a.deinit();
+    const b = try g.buffer(n * k * 2);
+    defer b.deinit();
+    const bias = try g.buffer(n * 4);
+    defer bias.deinit();
+    const out = try g.buffer(m * n * 4);
+    defer out.deinit();
+    const ctl = try g.buffer(16);
+    defer ctl.deinit();
+    ctl.as(u32)[1] = m / 4;
+    // Only the partial K tile contributes. Both output axes also have partial tiles.
+    for (0..m) |r| @memset(a.as(f16)[(r + 1) * k - 16 ..][0..16], @floatFromInt(r + 1));
+    for (0..n) |c| {
+        @memset(b.as(f16)[(c + 1) * k - 16 ..][0..16], @floatFromInt(c + 1));
+        bias.as(f32)[c] = @floatFromInt(c);
+    }
+    @memset(out.as(f32), -0.5);
+    var l = try g.ks.gemm(k, n, .bias_add, 1, 0, false, 4);
+    l.groups[1] = (m + kernels.GEMM_ROWS - 1) / kernels.GEMM_ROWS;
+    try g.run(l, &.{ a, b, out, bias, ctl }, &.{ 0, 0, 0, 0, 0 });
+    for (0..m) |r| for (0..n) |c| {
+        const want: f32 = @floatFromInt((r + 1) * (c + 1) * 16 + c);
+        try std.testing.expectEqual(want - 0.5, out.as(f32)[r * n + c]);
+    };
+}
+
+test "CUDA vision attention matches full noncausal softmax on partial tiles and 72-wide heads" {
+    if (!metal.is_cuda) return error.SkipZigTest;
+    const g = try Gpu.init();
+    defer g.deinit();
+    const n = 68;
+    const hd = 72;
+    const heads = 2;
+    const stride = n * hd * heads;
+    const qkv = try g.buffer(3 * stride * 2);
+    defer qkv.deinit();
+    const out = try g.buffer(stride * 2);
+    defer out.deinit();
+    var prng = std.Random.DefaultPrng.init(72);
+    const rng = prng.random();
+    const x = qkv.as(f16);
+    for (x) |*v| v.* = @floatCast(rng.float(f32) * 2 - 1);
+    const p = try g.ks.get("vis_attn", &.{
+        .{ .name = "HEADS", .value = heads }, .{ .name = "HD", .value = hd },
+        .{ .name = "TM", .value = 64 },       .{ .name = "TN", .value = 32 },
+        .{ .name = "SGS", .value = 4 },
+    });
+    var cmds = g.dev.commands();
+    g.dev.publish(qkv, 0, qkv.len());
+    cmds.setPipeline(p);
+    cmds.setBuffer(qkv, 0, 0);
+    cmds.setBuffer(out, 0, 1);
+    cmds.setBytes(std.mem.asBytes(&[2]u32{ n, 34 }), 2);
+    cmds.dispatch(.{ heads, (n + 63) / 64, 1 }, .{ 128, 1, 1 });
+    g.dev.fetch(out, 0, out.len());
+    cmds.commit();
+    try cmds.wait();
+    for (0..heads) |h| for (0..n) |i| {
+        var total: f64 = 0;
+        var sum: [hd]f64 = @splat(0);
+        for (0..n) |j| {
+            const key = stride + (h * n + j) * hd;
+            var dot: f64 = 0;
+            for (0..hd) |d| dot += @as(f64, x[(h * n + i) * hd + d]) * x[key + d];
+            const weight = @exp(dot / @sqrt(@as(f64, hd)));
+            total += weight;
+            for (0..hd) |d| sum[d] += weight * x[key + stride + d];
+        }
+        for (0..hd) |d| {
+            const got: f64 = out.as(f16)[(i * heads + h) * hd + d];
+            try std.testing.expectApproxEqAbs(sum[d] / total, got, 3e-4);
+        }
+    };
+}

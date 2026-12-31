@@ -7,7 +7,7 @@ const chat = @import("chat.zig");
 const model = @import("model.zig");
 const state = @import("state.zig");
 const sample = @import("sample.zig");
-const vision = if (@import("gpu.zig").is_cuda) @import("vision_none.zig") else @import("vision.zig");
+const vision = @import("vision.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const Value = std.json.Value;
 
@@ -98,11 +98,13 @@ pub const Server = struct {
         self.lock.lock();
         defer self.lock.unlock();
         if (conn.gone()) return;
+        if (@import("gpu.zig").is_cuda) self.md.dev.bind();
         self.requests += 1;
         if (images.items.len > 0) self.see(a, &ids, images.items) catch |e| return switch (e) {
-            error.OutOfMemory, error.GpuCommandFailed => e,
             error.NoVisionTower => fail(conn, a, 400, null, "images need the model's vision tower: start mote with --mmproj"),
-            else => fail(conn, a, 400, null, "an image must be a base64 `data:` URL of a picture ImageIO reads"),
+            error.NoImageDecoder => fail(conn, a, 500, null, "image decoder unavailable on this host (see server log)"),
+            error.BadImage, error.UnreadableImage => fail(conn, a, 400, null, "expected a base64 data URL with a readable image" ++ if (@import("gpu.zig").is_cuda) " (PNG, JPEG or WebP)" else ""),
+            else => e,
         };
         if (ids.items.len >= self.md.ctx) {
             const text = try std.fmt.allocPrint(a, "the prompt is {d} tokens, the context {d} (--ctx)", .{ ids.items.len, self.md.ctx });
@@ -170,8 +172,8 @@ pub const Server = struct {
             const marker = ";base64,";
             if (!std.mem.startsWith(u8, url, "data:")) return error.BadImage;
             const text = url[(std.mem.indexOf(u8, url, marker) orelse return error.BadImage) + marker.len ..];
-            const bytes = try a.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(text));
-            try std.base64.standard.Decoder.decode(bytes, text);
+            const bytes = try a.alloc(u8, std.base64.standard.Decoder.calcSizeForSlice(text) catch return error.BadImage);
+            std.base64.standard.Decoder.decode(bytes, text) catch return error.BadImage;
             const key = 1 << 31 | @as(u32, @truncate(std.hash.Wyhash.hash(0, bytes)));
             const image = for (kept.items) |*image| {
                 if (image.id == key) break image;

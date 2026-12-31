@@ -249,9 +249,8 @@ pub const Device = struct {
     /// `publish` sends what it wrote and `fetch` brings back what a kernel did.
     pub fn hostBuffer(self: Device, len: usize) !Buffer {
         var b = try self.buffer(len);
-        var h: Ptr = null;
-        try check("host alloc", driver.cuMemHostAlloc(&h, b.len_, 0));
-        b.host = @ptrCast(h);
+        errdefer b.deinit();
+        try b.ensureHost();
         @memset(b.host.?[0..b.len_], 0);
         return b;
     }
@@ -259,13 +258,9 @@ pub const Device = struct {
     /// A pinned snapshot for restoring a temporary view into an existing
     /// device allocation. The device address belongs to the shard window.
     pub fn snapshot(self: Device, b: Buffer, off: usize, bytes: []const u8) !Buffer {
-        self.bind();
         if (off > b.len() or bytes.len > b.len() - off) return error.Truncated;
-        var h: Ptr = null;
-        try check("snapshot", driver.cuMemHostAlloc(&h, bytes.len, 0));
-        const host: [*]u8 = @ptrCast(h);
-        @memcpy(host[0..bytes.len], bytes);
-        return .{ .id = b.id + off, .len_ = bytes.len, .host = host };
+        const host = try self.pinCopy(bytes);
+        return .{ .id = b.id + off, .len_ = bytes.len, .host = host.ptr };
     }
 
     pub fn restoreSnapshot(self: Device, view: Buffer) !void {
@@ -300,6 +295,26 @@ pub const Device = struct {
         }
         try check("copy", driver.cuStreamSynchronize(self.stream));
         return b;
+    }
+
+    /// A stable source for repeatedly uploading weights without staging on the caller's thread.
+    pub fn pinCopy(self: Device, bytes: []const u8) ![]u8 {
+        self.bind();
+        var h: Ptr = null;
+        try check("snapshot", driver.cuMemHostAlloc(&h, bytes.len, 0));
+        const host = @as([*]u8, @ptrCast(h))[0..bytes.len];
+        @memcpy(host, bytes);
+        return host;
+    }
+
+    pub fn freePinned(self: Device, bytes: []u8) void {
+        self.bind();
+        _ = driver.cuMemFreeHost(bytes.ptr);
+    }
+
+    pub fn upload(self: Device, to: Buffer, pinned: []const u8) !void {
+        std.debug.assert(pinned.len <= to.len());
+        try check("upload", driver.cuMemcpyHtoDAsync_v2(to.id, pinned.ptr, pinned.len, self.stream));
     }
 
     /// Bytes [off, off + len) of the host copy of `b` to the device, in order with the launches.
@@ -451,6 +466,15 @@ pub const Buffer = struct {
         return self.len_;
     }
 
+    /// Add a pinned staging area on first use. Text-only forwards never need
+    /// the host copy of the trunk's input streams.
+    pub fn ensureHost(self: *Buffer) !void {
+        if (self.host != null) return;
+        var h: Ptr = null;
+        try check("host alloc", driver.cuMemHostAlloc(&h, self.len_, 0));
+        self.host = @ptrCast(h);
+    }
+
     /// The host copy of a `hostBuffer`.
     pub fn bytes(self: Buffer) []u8 {
         return self.host.?[0..self.len_];
@@ -493,7 +517,7 @@ pub const Pipeline = struct {
     }
 };
 
-/// A launch's arguments are the device addresses of the buffers set, in the order of their indices.
+/// A launch takes device addresses or inline arguments of the same size, in order of index.
 const max_args = 16;
 
 /// Launches on a stream, in order.
@@ -513,6 +537,12 @@ pub const Commands = struct {
 
     pub fn setBuffer(self: *Commands, b: Buffer, offset: usize, index: usize) void {
         self.addr[index] = b.id + offset;
+        self.set |= @as(u32, 1) << @intCast(index);
+    }
+
+    /// Pass the vision grid by value, in one argument slot.
+    pub fn setBytes(self: *Commands, bytes: *const [@sizeOf(Dptr)]u8, index: usize) void {
+        self.addr[index] = std.mem.bytesToValue(Dptr, bytes);
         self.set |= @as(u32, 1) << @intCast(index);
     }
 

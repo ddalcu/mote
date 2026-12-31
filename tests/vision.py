@@ -5,7 +5,8 @@
 Pictures made here go through `mote tower` and through `Qwen4ExpVisionModel` holding the mmproj's tensors (as
 `mote weights` decodes them), fed by the release's image processor within Mote's pixel bounds. Every row of every
 picture must point the way the reference's does: a cosine of 0.99 at least. They cover a picture taken as it is,
-one enlarged, one shrunk, and one under the least size.
+one enlarged, one shrunk, and one under the least size. Also cover a partial attention tile, JPEG decoding
+and alpha compositing on white. The resize order follows Pillow 13.
 """
 
 import re
@@ -80,10 +81,19 @@ def picture(w, h, seed):
 
 failures = 0
 with tempfile.TemporaryDirectory() as tmp:
-    for i, (w, h) in enumerate([(640, 480), (500, 375), (1700, 1100), (90, 61)]):
+    cases = [(640, 480, "png", False), (500, 375, "png", False), (1700, 1100, "png", False), (90, 61, "png", False),
+             (357, 225, "jpg", False), (321, 230, "webp", True), (256, 320, "png", True)]
+    for i, (w, h, fmt, alpha) in enumerate(cases):
         im = picture(w, h, i)
-        im.save(f"{tmp}/{i}.png")
-        subprocess.run([binary, "tower", mmproj, f"{tmp}/{i}.png", f"{tmp}/{i}.rows", str(config.out_hidden_size)], check=True, capture_output=True)
+        path = f"{tmp}/{i}.{fmt}"
+        if alpha:
+            im.putalpha(Image.linear_gradient("L").resize(im.size))
+        im.save(path)
+        # Decode the actual file again for lossy formats and composite any transparent pixels.
+        with Image.open(path) as decoded:
+            rgba = decoded.convert("RGBA")
+            im = Image.alpha_composite(Image.new("RGBA", rgba.size, "white"), rgba).convert("RGB")
+        subprocess.run([binary, "tower", mmproj, path, f"{tmp}/{i}.rows", str(config.out_hidden_size)], check=True)
         raw = open(f"{tmp}/{i}.rows", "rb").read()
         grid = struct.unpack("<II", raw[:8])
         mine = np.frombuffer(raw[8:], dtype=np.float32).reshape(-1, config.out_hidden_size).astype(np.float64)
@@ -98,5 +108,5 @@ with tempfile.TemporaryDirectory() as tmp:
             cos = (mine * theirs).sum(1) / (np.linalg.norm(mine, axis=1) * np.linalg.norm(theirs, axis=1) + 1e-12)
             ok, detail = bool(np.isfinite(mine).all() and cos.min() >= 0.99), f"cosine to the reference's rows: least {cos.min():.5f}, mean {cos.mean():.5f}"
         failures += not ok
-        print(f"{'ok  ' if ok else 'FAIL'} the tower's rows of a {w} x {h} picture ({grid[0]} x {grid[1]} tokens): {detail}", flush=True)
+        print(f"{'ok  ' if ok else 'FAIL'} the tower's rows of a {w} x {h} {fmt} picture ({grid[0]} x {grid[1]} tokens): {detail}", flush=True)
 sys.exit(failures != 0)
