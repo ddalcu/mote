@@ -70,6 +70,16 @@ const Nvrtc = struct {
     nvrtcDestroyProgram: *const fn (*Ptr) callconv(.c) c_int,
 };
 
+// Optional cuBLAS path for large, unfused prompt projections.
+const Blas = struct {
+    cublasCreate_v2: *const fn (*Ptr) callconv(.c) Result,
+    cublasSetStream_v2: *const fn (Ptr, Ptr) callconv(.c) Result,
+    cublasGemmEx: *const fn (Ptr, c_int, c_int, c_int, c_int, c_int, *const f32, Dptr, c_int, c_int, Dptr, c_int, c_int, *const f32, Dptr, c_int, c_int, c_int, c_int) callconv(.c) Result,
+};
+var blas: Blas = undefined;
+var blas_handle: Ptr = null;
+const Product = struct { k: c_int, n: c_int, half_out: bool };
+
 var driver: Driver = undefined;
 var nvrtc: Nvrtc = undefined;
 var device: ?Device = null;
@@ -157,6 +167,13 @@ pub const Device = struct {
             for (&ev) |*e| try check("event", driver.cuEventCreate(e, 0));
             timing = ev;
         }
+        if (std.c.getenv("MOTE_BLAS") != null) {
+            if (openLibrary(Blas, &.{ "libcublas.so.13", "libcublas.so.12", "libcublas.so" }, "cuBLAS")) |lib| {
+                blas = lib;
+                var h: Ptr = null;
+                if (blas.cublasCreate_v2(&h) == 0 and blas.cublasSetStream_v2(h, d.stream) == 0) blas_handle = h;
+            } else |_| {}
+        }
         device = d;
         return d;
     }
@@ -237,6 +254,22 @@ pub const Device = struct {
         b.host = @ptrCast(h);
         @memset(b.host.?[0..b.len_], 0);
         return b;
+    }
+
+    /// A pinned snapshot for restoring a temporary view into an existing
+    /// device allocation. The device address belongs to the shard window.
+    pub fn snapshot(self: Device, b: Buffer, off: usize, bytes: []const u8) !Buffer {
+        self.bind();
+        if (off > b.len() or bytes.len > b.len() - off) return error.Truncated;
+        var h: Ptr = null;
+        try check("snapshot", driver.cuMemHostAlloc(&h, bytes.len, 0));
+        const host: [*]u8 = @ptrCast(h);
+        @memcpy(host[0..bytes.len], bytes);
+        return .{ .id = b.id + off, .len_ = bytes.len, .host = host };
+    }
+
+    pub fn restoreSnapshot(self: Device, view: Buffer) !void {
+        try check("restore output", driver.cuMemcpyHtoDAsync_v2(view.id, view.host.?, view.len(), self.stream));
     }
 
     /// A device buffer holding `bytes` (metal.zig wraps them where they are; the card has memory of its own): copied
@@ -441,11 +474,20 @@ pub const Buffer = struct {
 };
 
 pub const Pipeline = struct {
+    product: ?Product = null,
+
     id: Ptr,
     /// The buffer indices its function may write, a bit each.
     writes: u32 = 0,
     max_threads: u32 = 0,
 
+    pub fn hasBlas() bool {
+        return blas_handle != null;
+    }
+
+    pub fn gemm(k: usize, n: usize, half_out: bool) Pipeline {
+        return .{ .id = null, .writes = 4, .max_threads = 1, .product = .{ .k = @intCast(k), .n = @intCast(n), .half_out = half_out } };
+    }
     pub fn maxThreads(self: Pipeline) usize {
         return self.max_threads;
     }
@@ -458,12 +500,14 @@ const max_args = 16;
 pub const Commands = struct {
     stream: Ptr,
     func: Ptr = null,
+    product: ?Product = null,
     addr: [max_args]Dptr = undefined,
     set: u32 = 0,
     started: bool = false,
 
     pub fn setPipeline(self: *Commands, p: Pipeline) void {
         self.func = p.id;
+        self.product = p.product;
         self.set = 0;
     }
 
@@ -478,6 +522,18 @@ pub const Commands = struct {
             self.started = true;
             _ = driver.cuEventRecord(ev[0], self.stream);
         };
+        if (self.product) |g| {
+            const m: c_int = @intCast(groups[1]);
+            const alpha: f32 = 1;
+            const beta: f32 = 0;
+            // Row-major X times W transpose is column-major W transpose times X.
+            const rc = blas.cublasGemmEx(blas_handle, 1, 0, g.n, m, g.k, &alpha, self.addr[1], 2, g.k, self.addr[0], 2, g.k, &beta, self.addr[2], if (g.half_out) 2 else 0, g.n, 68, -1);
+            if (rc != 0) {
+                std.debug.print("cuBLAS error {d} at {d}x{d}x{d}\n", .{ rc, m, g.k, g.n });
+                failed = true;
+            }
+            return;
+        }
         var args: [max_args]Dptr = undefined;
         var ptrs: [max_args]?*anyopaque = undefined;
         var n: usize = 0;
@@ -537,3 +593,26 @@ pub const Pool = struct {
 
 /// A compiled library lives as long as the process.
 pub fn release(_: Id) void {}
+
+/// One fixed launch sequence. The caller owns all referenced buffers.
+pub const Replay = struct {
+    exec: Ptr = null,
+    pub fn begin(self: *Replay, dev: Device) !bool {
+        if (self.exec != null) {
+            try check("graph replay", driver.cuGraphLaunch(self.exec, dev.stream));
+            return false;
+        }
+        try check("capture", driver.cuStreamBeginCapture_v2(dev.stream, 1));
+        return true;
+    }
+    pub fn finish(self: *Replay, dev: Device) !void {
+        var graph: Ptr = null;
+        try check("end capture", driver.cuStreamEndCapture(dev.stream, &graph));
+        defer _ = driver.cuGraphDestroy(graph);
+        try check("instantiate", driver.cuGraphInstantiateWithFlags(&self.exec, graph, 0));
+        try check("first replay", driver.cuGraphLaunch(self.exec, dev.stream));
+    }
+    pub fn deinit(self: Replay) void {
+        if (self.exec != null) _ = driver.cuGraphExecDestroy(self.exec);
+    }
+};

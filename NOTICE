@@ -57,3 +57,13 @@ https://github.com/mrabarnett/mrab-regex
 `src/unicode_tables.zig` is generated from ds4.c's Qwen4 Unicode tables (MIT
 License), themselves the Unicode classes of the `regex` module (Apache License,
 Version 2.0).
+
+--------------------------------------------------------------------------------
+Basalt v0.11.0
+https://github.com/jesdga95/basalt
+Copyright (c) 2026 Jesús Gulfo
+Licensed under the MIT License (see kernels/BASALT-LICENSE).
+
+The sign expansion in `kernels/cuda/dp4a.cuh` adapts Basalt's `gu2.cuh`.
+The expert fragment layout in `kernels/cuda/moe_frag.cuh` follows
+`moe_fused_iq_v2.cuh`.

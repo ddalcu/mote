@@ -4,6 +4,9 @@
 // summed here as kernels/moe_sum.cu does, from the expert outputs at `y`, the shared expert's and its gate.
 // Macros: DIM, HC, ADD, NORM, HALF, XS (the row stride of `low`), LOW, THREADS, MOE, PICKS.
 #include "cuda/model.cuh"
+#if PACK_X
+#include "cuda/pack_x.cuh"
+#endif
 
 #if HALF
 typedef half HNT;
@@ -23,6 +26,9 @@ extern "C" __global__ void hc(float *h
 #endif
 #if MOE
                               , const float4 *shared, const float *shared_gate
+#endif
+#if PACK_X
+                              , uint8_t *xq
 #endif
 ) {
     GG_BUILTINS
@@ -69,7 +75,12 @@ extern "C" __global__ void hc(float *h
     for (uint k = 0; k < PER_THREAD; k++) {
         const uint i = k * THREADS + tid;
         if (i >= VECS) break;
-        store4(hns + 4 * i, reg[k] * (scale * ws[i]));
+        const float4 v = reg[k] * (scale * ws[i]);
+        store4(hns + 4 * i, v);
+#if PACK_X
+        // One whole stream per block, in the matvec's quant_x layout.
+        pack_x(v, xq, (m * HC + s) * (DIM / 32) + i / 8, i % 8, true);
+#endif
     }
 #endif
 }

@@ -146,8 +146,12 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mt
     // The tower and the conversations kept (the agent's one, or one a slot of the API's) take memory the context
     // and the chunk are fitted around.
     const tower_file = if (vision_on) mmproj orelse try findTower(gpa, path) else null;
+    var conversations: usize = if (port == null) 1 else @typeInfo(@FieldType(state.Cache, "slots")).array.len;
+    if (metal.is_cuda) if (std.c.getenv("MOTE_CACHE_SLOTS")) |v| {
+        conversations = std.math.clamp(std.fmt.parseInt(usize, std.mem.span(v), 10) catch conversations, 1, conversations);
+    };
     const md = try model.Model.load(gpa, path, ctx, mtp, ple, .{
-        .conversations = if (port == null) 1 else @typeInfo(@FieldType(state.Cache, "slots")).array.len,
+        .conversations = conversations,
         .extra = if (tower_file) |file| os.fileSize(file) else 0,
         .kv_tq_k = kv_tq_k,
         .kv_tq_v = kv_tq_v,
@@ -166,7 +170,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mt
         .eos = .{ try tok.special("<|im_end|>"), try tok.special("<|endoftext|>") },
     };
     // The agent's one conversation takes one slot; the API's clients may hold several.
-    try server.cache.warm(if (port == null) 1 else server.cache.slots.len);
+    try server.cache.warm(md.cache_slots);
     if (tower_file) |file| {
         if (vision.Tower.load(gpa, md.dev, &md.ker, file, md.hp.dim)) |t| {
             server.tower = t;
@@ -376,7 +380,7 @@ fn logits(gpa: std.mem.Allocator, path: []const u8, ids_path: []const u8, rows: 
                 _ = try md.draft(&st, ids.items[at + n], 0);
             }
             var cands: [5]model.Cand = undefined;
-            const lse = md.top(if (drafts) 0 else m, &cands);
+            const lse = if (drafts) md.topN(0, &cands, md.draftVocab()) else md.top(m, &cands);
             out("{d} {d}", .{ at + m, ids.items[at + m] });
             for (cands) |c| out(" {d}:{d:.4}", .{ c.id, c.logit - lse });
             out("\n", .{});

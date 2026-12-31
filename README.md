@@ -13,7 +13,7 @@ brew install mote
 mote
 ```
 
-Or from source: `./build.sh release && ./mote`.
+Or from source: `./build.sh release && ./mote`. For Linux with CUDA, see [Qwen4 on a 16 GiB RTX 5060 Ti](CUDA-5060.md).
 
 - Zig and Metal on system frameworks only: no MLX, no llama.cpp, no Python.
 - Reads every GGUF quant unsloth ships, IQ1 to BF16, straight from the file. Blocks are decoded inside the Metal kernels.

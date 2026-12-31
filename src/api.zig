@@ -117,8 +117,11 @@ pub const Server = struct {
             try reply.chunk("\"role\":\"assistant\",\"content\":\"\"", null);
         }
 
+        const temperature: f32 = @floatCast(number(field(root, "temperature")) orelse self.temperature);
+        self.md.greedy_only = @import("gpu.zig").is_cuda and temperature <= 0 and top_logprobs == null and std.c.getenv("MOTE_GREEDY") != null;
+        defer self.md.greedy_only = false;
         var run = try self.start(ids.items, .{
-            .temperature = @floatCast(number(field(root, "temperature")) orelse self.temperature),
+            .temperature = temperature,
             .top_k = @intFromFloat(@max(0, number(field(root, "top_k")) orelse @as(f64, @floatFromInt(self.top_k)))),
             .top_p = @floatCast(number(field(root, "top_p")) orelse self.top_p),
             .rng = .init(@intFromFloat(@abs(number(field(root, "seed")) orelse @as(f64, @floatFromInt(os.nowNs() % (1 << 52)))))),
@@ -259,9 +262,11 @@ pub const Run = struct {
         if (r.last) |token| try r.slot.next(md, token);
         r.last = null;
         if (r.slot.st.ids.items.len >= md.ctx) return null;
-        r.lse = md.top(r.slot.row, &r.cands);
-        r.pick = r.sampler.pick(&r.cands);
-        const token = r.cands[r.pick].id;
+        const token = if (md.greedy_only) md.greedyId(r.slot.row, md.hp.vocab) else blk: {
+            r.lse = md.top(r.slot.row, &r.cands);
+            r.pick = r.sampler.pick(&r.cands);
+            break :blk r.cands[r.pick].id;
+        };
         r.ended = token == r.server.eos[0] or token == r.server.eos[1];
         if (r.ended) return null;
         r.last = token;
@@ -384,7 +389,7 @@ fn effortOf(root: Value) chat.Effort {
     if (!(boolean(field(root, "enable_thinking")) orelse boolean(field(kwargs, "enable_thinking")) orelse true)) return .off;
     const word = string(field(root, "reasoning_effort")) orelse return .high;
     const levels = [_]struct { []const u8, chat.Effort }{
-        .{ "off", .off },   .{ "none", .off },   .{ "minimal", .low }, .{ "low", .low },
+        .{ "off", .off },     .{ "none", .off },  .{ "minimal", .low }, .{ "low", .low },
         .{ "xhigh", .xhigh }, .{ "max", .xhigh },
     };
     for (levels) |l| if (std.mem.eql(u8, word, l[0])) return l[1];

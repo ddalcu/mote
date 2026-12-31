@@ -53,6 +53,7 @@ __device__ __forceinline__ void imma_run(float (&acc)[NJ][4], const uint8_t *con
     };
     load(0, 0);
     cp_async_commit();
+#pragma unroll 2
     for (int step = 0; step < STEPS; step++) {
         if (step + 1 < STEPS) load((step + 1) & 1, step + 1);
         cp_async_commit();
@@ -73,20 +74,38 @@ __device__ __forceinline__ void imma_run(float (&acc)[NJ][4], const uint8_t *con
         for (int sl = 0; sl < SLICES; sl++) {
             const int *x0 = xt + (wt_slot * 16 + gid) * WSTR + sl * RW, *x1 = x0 + 8 * WSTR;
             const float xd0 = __int_as_float(x0[8]), xs0 = __int_as_float(x0[9]), xd1 = __int_as_float(x1[8]), xs1 = __int_as_float(x1[9]);
+#if TY == 10
+            int low[2] = {};
+#pragma unroll
+            for (int i=0;i<4;i++) {
+                low[0] = __dp4a(0x01010101, x0[i], low[0]);
+                low[1] = __dp4a(0x01010101, x1[i], low[1]);
+            }
+#endif
             const uint a_lo[2] = {uint(x0[tg]), uint(x1[tg])}, a_hi[2] = {uint(x0[4 + tg]), uint(x1[4 + tg])};
 #pragma unroll
             for (int j = 0; j < NJ; j++) {
                 const int *wb = wt + ((wi + WW * j) * 8) * WSTR + sl * RW;
                 const int *wg = wb + gid * WSTR;
                 int c0[4] = {0, 0, 0, 0}, c1[4] = {0, 0, 0, 0};
+#if DP_SPLIT
                 mma_s8(c0, a_lo, uint(wg[tg]));
-                mma_s8(DP_SPLIT ? c1 : c0, a_hi, uint(wg[4 + tg]));
+                mma_s8(c1, a_hi, uint(wg[4 + tg]));
+#else
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+r"(c0[0]), "+r"(c0[1]), "+r"(c0[2]), "+r"(c0[3])
+                    : "r"(a_lo[0]), "r"(a_lo[1]), "r"(a_hi[0]), "r"(a_hi[1]), "r"(uint(wg[tg])), "r"(uint(wg[4+tg])));
+#endif
 #pragma unroll
                 for (int e = 0; e < 4; e++) {
                     const int *wc = wb + (2 * tg + (e & 1)) * WSTR;
-                    const float sc0 = __int_as_float(wc[8]), sc1 = __int_as_float(wc[9]), mn = __int_as_float(wc[10]);
+                    const float sc0 = __int_as_float(wc[8]), sc1 = __int_as_float(wc[9]), mn = DP_OFFSET ? __int_as_float(wc[10]) : 0.0f;
                     const float xd = e >> 1 ? xd1 : xd0, xsum = e >> 1 ? xs1 : xs0;
-                    acc[j][e] += xd * (sc0 * float(c0[e]) + (DP_SPLIT ? sc1 * float(c1[e]) : 0.0f)) + mn * xsum;
+#if TY == 10
+                    acc[j][e] += xd * (sc0 * float(c0[e]) + sc1 * float(low[e>>1])) + mn * xsum;
+#else
+                    acc[j][e] += xd * (sc0 * float(c0[e]) + (DP_SPLIT ? sc1 * float(c1[e]) : 0.0f)) + (DP_OFFSET ? mn * xsum : 0.0f);
+#endif
                 }
             }
         }

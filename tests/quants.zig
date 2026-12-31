@@ -431,3 +431,237 @@ test "real tensors: one of each type in the pack, rows sampled through the no-co
         for ([_]usize{ 1, 8 }) |m| try checkMatvec(g, t.ty, k, n, m, shard, @intCast(t.offset + row0 * rb), ref, prng.random());
     }
 }
+
+test "CUDA packed activations give the reference dot in integer matvec and dense GEMM" {
+    if (!metal.is_cuda) return error.SkipZigTest;
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(5060);
+    const rng = prng.random();
+    const k = 512;
+    const n = 83;
+    const m = 77;
+    const x = try g.buffer(m * k * 4);
+    defer x.deinit();
+    const xq = try g.buffer(m * (k / 32) * 48);
+    defer xq.deinit();
+    const out = try g.buffer(m * n * 4);
+    defer out.deinit();
+    const ctl = try g.buffer(16);
+    defer ctl.deinit();
+    ctl.as(u32)[1] = m;
+    for (x.as(f32), 0..) |*v, j| v.* = if (j < 32) 0 else rng.float(f32) - 0.5;
+    try g.run(try g.ks.quantX(k, k, m, false), &.{ x, xq }, &.{ 0, 0 });
+    const act = try gpa.alloc(f32, m * k);
+    defer gpa.free(act);
+    for (0..m * k / 32) |sl| {
+        const rec = xq.bytes()[sl * 48 ..][0..48];
+        const d: f32 = @bitCast(std.mem.readInt(u32, rec[32..36], .little));
+        for (act[sl * 32 ..][0..32], rec[0..32]) |*v, q| v.* = d * @as(f32, @floatFromInt(@as(i8, @bitCast(q))));
+    }
+    const ref = try gpa.alloc(f32, k * n);
+    defer gpa.free(ref);
+    var covered: usize = 0;
+    inline for (quantized) |ty| {
+        if (kernels.Kernels.intMma(ty)) {
+            covered += 1;
+            const w = try g.buffer(kernels.rowBytes(ty, k) * n);
+            defer w.deinit();
+            try makeWeight(ty, rng, k, n, w.bytes(), ref);
+            for ([_]usize{ 3, m }) |count| {
+                @memset(out.bytes(), 0xff);
+                if (count == m) {
+                    var l = try g.ks.gemmInt(ty, k, n, .none, 0, 0, false, 1);
+                    l.groups[1] = (m + kernels.GEMM_INT_ROWS - 1) / kernels.GEMM_INT_ROWS;
+                    try g.run(l, &.{ xq, w, out, null, ctl }, &.{ 0, 0, 0, 0, 0 });
+                } else {
+                    const cfg = kernels.Mat{ .ty = ty, .k = k, .n = n, .m = count, .quantized = true };
+                    try std.testing.expect(kernels.Kernels.dp4a(cfg));
+                    try g.run(try g.ks.matvec(cfg), &.{ w, xq, out }, &.{ 0, 0, 0 });
+                }
+                for (0..count) |row| for (0..n) |col| {
+                    var want: f64 = 0;
+                    var scale: f64 = 0;
+                    for (act[row * k ..][0..k], ref[col * k ..][0..k]) |a, v| {
+                        const p = @as(f64, a) * v;
+                        want += p;
+                        scale += @abs(p);
+                    }
+                    const got = out.as(f32)[row * n + col];
+                    if (!(@abs(want - got) <= 1e-5 * scale + 1e-7)) {
+                        std.debug.print("{s} count={d} row={d} column={d}: GPU {d}, CPU {d}\n", .{ @tagName(ty), count, row, col, got, want });
+                        return error.TestUnexpectedResult;
+                    }
+                };
+            }
+        }
+    }
+    std.debug.print("  {d} CUDA integer types tested\n", .{covered});
+    if (std.c.getenv("MOTE_ALL_QUANTS") != null and std.c.getenv("MOTE_NO_DP4A") == null) try std.testing.expectEqual(quantized.len, covered);
+}
+
+test "CUDA hyper-connection mix matches dequantized weights for every decode width" {
+    if (!metal.is_cuda) return error.SkipZigTest;
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(5046);
+    const rng = prng.random();
+    const k = 256;
+    const hc = 4;
+    const xs = k + hc;
+    const dim = 73; // Includes a partial output block in both layouts.
+    const rows = hc * dim;
+    const a = try g.buffer(5 * xs * 4);
+    defer a.deinit();
+    const h = try g.buffer(5 * rows * 4);
+    defer h.deinit();
+    const out = try g.buffer(5 * dim * 4);
+    defer out.deinit();
+    for (h.as(f32)) |*v| v.* = rng.float(f32) * 2 - 1;
+    // The same CPU reference covers both paths. Every nonzero 32-value
+    // slice is already exactly representable after INT8 quantization.
+    for (a.as(f32), 0..) |*v, j| {
+        const i = j % xs;
+        const q: i32 = if (i < 32) 0 else if (i % 32 == 0) 127 else rng.intRangeAtMost(i32, -127, 127);
+        v.* = @as(f32, @floatFromInt(q)) / 65536;
+    }
+    const ref = try gpa.alloc(f32, rows * k);
+    defer gpa.free(ref);
+    inline for (.{ GgmlType.q4_k, GgmlType.q6_k, GgmlType.q8_0 }) |ty| {
+        const w = try g.buffer(kernels.rowBytes(ty, k) * rows);
+        defer w.deinit();
+        try makeWeight(ty, rng, k, rows, w.bytes(), ref);
+        for (1..6) |m| {
+            @memset(out.bytes(), 0xff);
+            try g.run(try g.ks.hcMix(ty, k, dim, hc, m, xs), &.{ w, a, h, out }, &.{ 0, 0, 0, 0 });
+            for (0..m) |r| for (0..dim) |col| {
+                var want: f64 = 0;
+                for (0..hc) |stream| {
+                    const j = stream * dim + col;
+                    var dot: f64 = 0;
+                    for (a.as(f32)[r * xs ..][0..k], ref[j * k ..][0..k]) |x, y| dot += @as(f64, x) * y;
+                    want += @as(f64, h.as(f32)[r * rows + j]) / (1 + @exp(-dot));
+                }
+                const got = out.as(f32)[r * dim + col];
+                try std.testing.expectApproxEqAbs(want / hc, @as(f64, got), 3e-6);
+            };
+        }
+    }
+}
+
+test "CUDA narrow projections preserve the single-warp dot with padded input and output rows" {
+    if (!metal.is_cuda) return error.SkipZigTest;
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(2416);
+    const rng = prng.random();
+    const k = 2048;
+    const n = 37;
+    const xs = k + 16;
+    const os = n + 3;
+    const x = try g.buffer(5 * xs * 4);
+    defer x.deinit();
+    for (x.as(f32)) |*v| v.* = rng.float(f32) - 0.5;
+    const out = try g.buffer(5 * os * 4);
+    defer out.deinit();
+    const ref = try gpa.alloc(f32, k * n);
+    defer gpa.free(ref);
+    inline for (.{ GgmlType.f32, GgmlType.bf16 }) |ty| {
+        const w = try g.buffer(kernels.rowBytes(ty, k) * n);
+        defer w.deinit();
+        try makeWeight(ty, rng, k, n, w.bytes(), ref);
+        // Five rows use the general matvec. Compare the smaller launches
+        // to its leading rows, including the guard words in the padding.
+        var expected: [5 * os]u32 = undefined;
+        for ([_]usize{ 5, 1, 2, 3, 4 }) |m| {
+            @memset(out.bytes(), 0xff);
+            const launch = try g.ks.matvec(.{ .ty = ty, .k = k, .n = n, .m = m, .xs = xs, .os = os });
+            try g.run(launch, &.{ w, x, out }, &.{ 0, 0, 0 });
+            const words = out.as(u32)[0 .. m * os];
+            if (m == 5) @memcpy(&expected, words) else try std.testing.expectEqualSlices(u32, expected[0..words.len], words);
+        }
+    }
+}
+
+test "CUDA stream normalization packs the same records as quant_x" {
+    if (!metal.is_cuda) return error.SkipZigTest;
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    const dim = 2048;
+    const hc = 4;
+    const m = 3;
+    const k = dim * hc;
+    const h = try g.buffer(m * k * 4);
+    defer h.deinit();
+    const w = try g.buffer(k * 4);
+    defer w.deinit();
+    const hn = try g.buffer(m * k * 4);
+    defer hn.deinit();
+    const bytes = m * (k / 32) * 48;
+    const expected = try g.buffer(bytes);
+    defer expected.deinit();
+    const got = try g.buffer(bytes);
+    defer got.deinit();
+    var prng = std.Random.DefaultPrng.init(2417);
+    const rng = prng.random();
+    for (h.as(f32)) |*v| v.* = rng.float(f32) - 0.5;
+    @memset(h.as(f32)[0..dim], 0);
+    for (w.as(f32)) |*v| v.* = rng.float(f32) - 0.5;
+    @memset(expected.bytes(), 0);
+    @memset(got.bytes(), 0);
+    const pipeline = try g.ks.get("hc", &.{
+        .{ .name = "DIM", .value = dim }, .{ .name = "HC", .value = hc },
+        .{ .name = "ADD", .value = 0 },   .{ .name = "NORM", .value = 1 },
+        .{ .name = "HALF", .value = 0 },  .{ .name = "THREADS", .value = dim / 4 },
+        .{ .name = "MOE", .value = 0 },   .{ .name = "PACK_X", .value = 1 },
+    });
+    try g.run(.{ .pipeline = pipeline, .groups = .{ hc, m, 1 }, .group = .{ dim / 4, 1, 1 } }, &.{ h, w, hn, got }, &.{ 0, 0, 0, 0 });
+    try g.run(try g.ks.quantX(k, k, m, false), &.{ hn, expected }, &.{ 0, 0 });
+    try std.testing.expectEqualSlices(u8, expected.bytes(), got.bytes());
+}
+
+test "CUDA split Q6_K mix preserves the full-precision activation path" {
+    if (!metal.is_cuda or std.c.getenv("MOTE_SPLIT_FLOAT") == null) return error.SkipZigTest;
+    if (std.c.getenv("MOTE_HC_INT8")) |mode| {
+        if (std.mem.eql(u8, std.mem.span(mode), "all")) return error.SkipZigTest;
+    }
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(2418);
+    const rng = prng.random();
+    const k = 256;
+    const dim = 73;
+    const hc = 4;
+    const xs = k + hc;
+    const rows = dim * hc;
+    const w = try g.buffer(kernels.rowBytes(.q6_k, k) * rows);
+    defer w.deinit();
+    const ref = try gpa.alloc(f32, k * rows);
+    defer gpa.free(ref);
+    try makeWeight(.q6_k, rng, k, rows, w.bytes(), ref);
+    const a = try g.buffer(5 * xs * 4);
+    defer a.deinit();
+    const h = try g.buffer(5 * rows * 4);
+    defer h.deinit();
+    const out = try g.buffer(5 * dim * 4);
+    defer out.deinit();
+    for (a.as(f32)) |*v| v.* = (rng.float(f32) - 0.5) * 0.03;
+    for (h.as(f32)) |*v| v.* = rng.float(f32) - 0.5;
+    var expected: [5 * dim]u32 = undefined;
+    for ([_]usize{ 5, 1, 2, 3, 4 }) |m| {
+        @memset(out.bytes(), 0xff);
+        try g.run(try g.ks.hcMix(.q6_k, k, dim, hc, m, xs), &.{ w, a, h, out }, &.{ 0, 0, 0, 0 });
+        const words = out.as(u32)[0 .. m * dim];
+        if (m == 5) @memcpy(&expected, words) else try std.testing.expectEqualSlices(u32, expected[0..words.len], words);
+    }
+}
