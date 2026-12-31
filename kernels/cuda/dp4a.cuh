@@ -37,7 +37,10 @@ __device__ __forceinline__ int dp_negate(int grid, uint neg) {
     const uint signs = (neg & 15u) * 0x10204080u;
     int m;
     asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(m) : "r"(signs));
-    return __vsub4(grid ^ m, m);
+    // IQ2 and IQ3 store strictly positive magnitudes. In each selected
+    // byte, complementing a nonzero magnitude leaves room to add one
+    // without a carry into the next byte.
+    return int((uint(grid) ^ uint(m)) + (uint(m) & 0x01010101u));
 }
 
 __device__ __forceinline__ float dp_half(unsigned short h) { return __half2float(__ushort_as_half(h)); }

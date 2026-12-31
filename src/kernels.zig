@@ -306,9 +306,18 @@ pub const Kernels = struct {
         });
         if (o.os != 0) try macros.append(self.gpa, .{ .name = "OS", .value = @intCast(o.os) });
         if (wantsSlices(unitElems(o.ty), o.k)) try macros.append(self.gpa, .{ .name = "UNIT32", .value = 1 });
+        const split_float = (o.ty == .bf16 or o.ty == .f32) and o.k == 2048 and o.n <= 512 and o.m <= 4 and
+            o.act == .none and o.picks == 0 and !o.pair and !o.quantized and std.c.getenv("MOTE_SPLIT_FLOAT") != null;
+        if (split_float) try macros.append(self.gpa, .{ .name = "SPLIT_FLOAT", .value = 1 });
         const p = try self.get("matvec", macros.items);
+        if (split_float) return .{ .pipeline = p, .groups = .{ 1, o.n, 1 }, .group = .{ SIMD_WIDTH, 8, 1 } };
         const tasks = o.n * (if (o.picks > 0) o.m * o.picks else 1);
-        const blocks = @min((tasks + CUDA_WARPS - 1) / CUDA_WARPS, self.dev.cores() * CUDA_BLOCKS);
+        // The indexed IQ expert kernels stage a codebook in every block.
+        // Give a block a few more rows to amortize that copy while keeping
+        // up to 40 warps in flight per SM on the 5060 Ti.
+        const staged = o.picks != 0 and o.quantized and (dp4aGrid(o.ty) orelse 0) != 0;
+        const per_sm: usize = if (staged) 10 else CUDA_BLOCKS;
+        const blocks = @min((tasks + CUDA_WARPS - 1) / CUDA_WARPS, self.dev.cores() * per_sm);
         return .{ .pipeline = p, .groups = .{ 1, blocks, 1 }, .group = .{ SIMD_WIDTH, CUDA_WARPS, 1 } };
     }
 
@@ -367,9 +376,20 @@ pub const Kernels = struct {
             .{ .name = "DIM", .value = @intCast(dim) },
         });
         if (slices) try macros.append(self.gpa, .{ .name = "UNIT32", .value = 1 });
-        if (std.c.getenv("MOTE_HC_INT8") != null) try macros.append(self.gpa, .{ .name = "HC_INT8", .value = 1 });
+        // Each specialized path assigns a whole warp per output column.
+        // The general decoder can pack several columns into one warp.
+        const narrow = low == 256 and hc == 4 and m <= CUDA_WARPS;
+        const mode = if (std.c.getenv("MOTE_HC_INT8")) |v| std.mem.span(v) else "";
+        const int8 = narrow and xs % 4 == 0 and mode.len != 0 and !std.mem.eql(u8, mode, "0") and std.c.getenv("MOTE_NO_DP4A") == null;
+        const all_k = std.mem.eql(u8, mode, "all");
+        const q4 = ty == .q4_k and (all_k or std.mem.eql(u8, mode, "q4"));
+        const packed_k = int8 and (q4 or (ty == .q6_k and all_k));
+        const split_q6 = narrow and ty == .q6_k and !packed_k and std.c.getenv("MOTE_SPLIT_FLOAT") != null;
+        if (int8 and ty == .q8_0) try macros.append(self.gpa, .{ .name = "HC_INT8", .value = 1 });
+        if (packed_k) try macros.append(self.gpa, .{ .name = "HC_K", .value = 1 });
+        if (split_q6) try macros.append(self.gpa, .{ .name = "HC_Q6_FLOAT", .value = 1 });
         const p = try self.get("hc_mix", macros.items);
-        const per_block = CUDA_WARPS * (SIMD_WIDTH / lanes);
+        const per_block = if (packed_k or split_q6) CUDA_WARPS else CUDA_WARPS * (SIMD_WIDTH / lanes);
         return .{ .pipeline = p, .groups = .{ 1, (dim + per_block - 1) / per_block, 1 }, .group = .{ SIMD_WIDTH, CUDA_WARPS, 1 } };
     }
 

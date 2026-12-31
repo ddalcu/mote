@@ -2,7 +2,7 @@
 // XR rows of K values, XS apart (a multiple of 4), floats or, XH, halfs. 8 lanes to a slice, 4 values each, so a warp takes
 // 4 slices in a load that is whole cache lines. Macros: K, XS, XR, XH. Buffers: 0 the values, 1 the records.
 #include "cuda/common.cuh"
-#include "cuda/dp_quant.cuh"
+#include "cuda/pack_x.cuh"
 
 extern "C" __global__ void __launch_bounds__(128) quant_x(const
 #if XH
@@ -25,16 +25,5 @@ extern "C" __global__ void __launch_bounds__(128) quant_x(const
         v = *(const float4 *)(x + size_t(r) * XS + 32 * s + 4 * part);
 #endif
     }
-    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-#pragma unroll
-    for (uint o = 1; o < 8; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(FULL_MASK, amax, o));
-    const float d = amax * (1.0f / 127.0f), id = d > 0.0f ? 1.0f / d : 0.0f;
-    const int a = __float2int_rn(v.x * id), b = __float2int_rn(v.y * id), c = __float2int_rn(v.z * id), e = __float2int_rn(v.w * id);
-    int sum = a + b + c + e;
-#pragma unroll
-    for (uint o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(FULL_MASK, sum, o);
-    if (!live) return;
-    uint8_t *rec = out + size_t(g) * DP_REC;
-    *(int *)(rec + 4 * part) = (a & 0xFF) | ((b & 0xFF) << 8) | ((c & 0xFF) << 16) | (e << 24);
-    if (part == 0) *(float2 *)(rec + 32) = make_float2(d, d * float(sum));
+    pack_x(v, out, g, part, live);
 }

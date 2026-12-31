@@ -111,7 +111,7 @@ pub const Slot = struct {
         self.bucket = match.bucket;
         const room = @min(md.slots, md.ctx - st.ids.items.len);
         const dyn = md.dev.dynamicCaching();
-        const by_head = if (md.hp.mtp) plan(&self.comes, if (dyn) draft_cost else 0.52, room) else Plan{ .n = 1, .rate = 1 };
+        const by_head = if (md.hp.mtp) plan(&self.comes, if (dyn) md.draft_cost orelse draft_cost else 0.52, room) else Plan{ .n = 1, .rate = 1 };
         const by_copy = plan(&self.copy_comes[self.bucket], if (dyn) copy_cost else 0.52, @min(room, 1 + found));
         self.copying = by_copy.rate > by_head.rate;
         var n = if (self.copying) by_copy.n else by_head.n;

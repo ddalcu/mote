@@ -69,6 +69,42 @@ extern "C" __global__ void matvec(const uint8_t *w,
 ) {
     GG_BUILTINS
     const uint lid = thread_index_in_simdgroup;
+#ifdef SPLIT_FLOAT
+    // Qwen4's F32 router and narrow BF16 projections. Four lanes
+    // share each 32-value unit, one per component of GgDot's float4.
+    // Add the components and then the two units per lane in precisely
+    // the order of the usual single-warp dot.
+    const uint row = blockIdx.y;
+    const uint warp = threadIdx.y;
+    const uint tid = warp * 32 + lid;
+    const uint unit = tid / 4, component = tid % 4;
+    const uint start = UNIT * unit + component;
+    float v[M] = {};
+#pragma unroll
+    for (uint i = 0; i < UNIT; i += 4) {
+#if TY == 0
+        const float q = ((const float *)w)[row * K + start + i];
+#else
+        const float q = __uint_as_float(uint(((const ushort *)w)[row * K + start + i]) << 16);
+#endif
+#pragma unroll
+        for (uint m = 0; m < M; m++) v[m] += q * x[m * XS + start + i];
+    }
+    __shared__ float terms[M][64];
+#pragma unroll
+    for (uint m = 0; m < M; m++) {
+        float a = v[m];
+#pragma unroll
+        for (uint i = 1; i < 4; i++) a += __shfl_sync(FULL_MASK, v[m], i, 4);
+        if (!component) terms[m][unit] = a;
+    }
+    __syncthreads();
+    if (warp < M) {
+        const uint m = warp;
+        const float a = warp_sum(terms[m][lid] + terms[m][lid + 32]);
+        if (!lid) out[m * OS + row] = a;
+    }
+#else
 #if DP4A
 #ifdef DP_GRID_T
     DP_GRID_STAGE
@@ -182,4 +218,5 @@ extern "C" __global__ void matvec(const uint8_t *w,
             out[at] = v;
         }
     }
+#endif
 }

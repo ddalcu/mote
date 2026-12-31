@@ -560,6 +560,8 @@ pub const Model = struct {
     scratch: Scratch,
     /// Maximum simultaneous conversation histories, independent of MTP depth.
     cache_slots: usize = 1,
+    /// Measured cost of an extra verified draft, in single-token forwards.
+    draft_cost: ?f32 = null,
     // Very tight CUDA fits can lend output.weight to the prompt, then
     // restore it once for all the generated tokens. The row program never
     // uses this space, so verifier, cache and graph lifetimes are separate.
@@ -647,6 +649,10 @@ pub const Model = struct {
             .ngram_rows = try gpa.alloc(u64, max_chunk_rows * hp.ple_heads),
             .profile = if (!metal.is_web and std.c.getenv("MOTE_PROFILE") != null) @splat(.empty) else null,
         };
+        if (metal.is_cuda) if (std.c.getenv("MOTE_DRAFT_COST")) |v| {
+            const cost = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0;
+            if (cost > 0 and cost <= 1) md.draft_cost = cost;
+        };
         if (metal.is_cuda) if (std.c.getenv("MOTE_DRAFT_SLOTS")) |v| {
             md.slots = std.math.clamp(std.fmt.parseInt(usize, std.mem.span(v), 10) catch md.slots, 2, slots);
         };
@@ -673,7 +679,17 @@ pub const Model = struct {
             } else if (md.head_space != null) try md.fitCuda(fit, md.chunk_rows);
         }
         try md.allocScratch();
-        if (!metal.is_web) (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
+        if (!metal.is_web) {
+            const ready = metal.is_cuda and std.c.getenv("MOTE_WARM_NGRAM") != null;
+            if (ready) md.retireUploads();
+            const worker = try std.Thread.spawn(.{}, warmTable, .{ md, ready });
+            if (ready) {
+                // Overlap the first kernel build and the disk reads. The
+                // server can accept requests only after both are done.
+                defer worker.join();
+                try md.warm();
+            } else worker.detach();
+        }
         return md;
     }
 
@@ -1239,8 +1255,10 @@ pub const Model = struct {
             const md = b.md;
             const hp = md.hp;
             const s = b.work;
-            try b.streams(add_y, try b.param(3, norm));
             const dn = try b.w(down);
+            const pack = metal.is_cuda and b.m <= max_rows and hp.dim % 128 == 0 and dn.k == hp.dim * hp.hc and
+                std.c.getenv("MOTE_PACK_HC") != null and kernels.Kernels.dp4a(.{ .ty = dn.ty, .k = dn.k, .n = dn.rows, .m = b.m });
+            try b.streams(add_y, try b.param(3, norm), pack);
             try b.linear(dn, s.hn, s.low, .{ .act = .hc });
             const u = try b.w(up);
             if (b.m > max_rows) {
@@ -1260,13 +1278,13 @@ pub const Model = struct {
         }
 
         /// kernels/hc.metal: h += y by the injection weights, and / or hn = h normed.
-        fn streams(b: *Builder, add_y: bool, norm: ?Bind) !void {
+        fn streams(b: *Builder, add_y: bool, norm: ?Bind, pack: bool) !void {
             const hp = b.md.hp;
             const s = b.work;
             const moe_y = b.moe_y;
             std.debug.assert(add_y or !moe_y);
             b.moe_y = false;
-            var binds: [7]Bind = undefined;
+            var binds: [8]Bind = undefined;
             var nb: usize = 1;
             binds[0] = fx(0, b.h orelse s.h);
             if (add_y) {
@@ -1284,12 +1302,20 @@ pub const Model = struct {
                 binds[nb + 1] = fx(4, s.hn);
                 nb += 2;
             }
+            if (pack) {
+                binds[nb] = fx(7, s.xq);
+                nb += 1;
+            }
             const threads: usize = if (b.m > max_rows) 128 else @min(wide, hp.dim / 4);
             try b.kernel("hc", &.{
                 mac("DIM", hp.dim),              mac("HC", hp.hc),       mac("ADD", @intFromBool(add_y)),           mac("NORM", @intFromBool(norm != null)),
                 mac("XS", hp.low + hp.hc),       mac("LOW", hp.low),     mac("HALF", @intFromBool(b.m > max_rows)), mac("THREADS", threads),
-                mac("MOE", @intFromBool(moe_y)), mac("PICKS", hp.picks),
+                mac("MOE", @intFromBool(moe_y)), mac("PICKS", hp.picks), mac("PACK_X", @intFromBool(pack)),
             }, .{ hp.hc, 0, 1 }, .{ threads, 1, 1 }, binds[0..nb]);
+            if (pack) {
+                const k = hp.dim * hp.hc;
+                b.quant = .{ .x = s.hn.key(), .k = k, .xs = k, .rows = b.m };
+            }
         }
 
         fn gdn(b: *Builder, index: usize) !void {
@@ -1426,11 +1452,16 @@ pub const Model = struct {
             // Issue the shared expert's gate/up right beside the router projection (both read s.x into disjoint
             // scratch), so moe_route and ffn_down_shexp also overlap behind a single barrier.
             try b.swiglu(try b.w("ffn_gate_shexp.weight"), try b.w("ffn_up_shexp.weight"), s.x, s.sh_gate, s.sh_hidden, false);
+            const packed_input = b.quant;
             const parts: usize = if (hp.experts == 256 and hp.picks <= 8) 1 else wide / hp.experts;
             try b.kernel("moe_route", &.{ mac("N", hp.experts), mac("PICKS", hp.picks), mac("DIM", hp.dim), mac("PARTS", parts) }, .{ 0, 1, 1 }, .{ hp.experts * parts, 1, 1 }, &.{
                 fx(0, s.route), fx(1, s.pick), fx(2, s.x), try b.param(3, "ffn_gate_inp_shexp.weight"), fx(4, s.shared_gate),
             });
-            try b.linear(try b.w("ffn_down_shexp.weight"), s.sh_hidden, s.sh_out, .{});
+            // Routing only reads x. Finish both gate/up projections before
+            // either down projection overwrites their packed input on CUDA.
+            const shared_down = try b.w("ffn_down_shexp.weight");
+            const reuse = metal.is_cuda and b.m <= max_rows and packed_input != null;
+            if (reuse) b.quant = packed_input else try b.linear(shared_down, s.sh_hidden, s.sh_out, .{});
             if (b.m > max_rows) {
                 // The pairs sorted by expert: a bank's weights are then decoded once per tile of an expert's rows.
                 try b.kernel("moe_sort", &.{ mac("EXPERTS", hp.experts), mac("PICKS", hp.picks), mac("TR", b.tile) }, .{ 1, 1, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.pick), fx(1, s.order), fx(2, s.runs), fx(3, b.ctl) });
@@ -1459,6 +1490,7 @@ pub const Model = struct {
                 try b.gather(down, null, if (di) s.qh else s.ex_hidden, s.ex_out, .weigh, null, 0);
             } else {
                 try b.swiglu(try b.w("ffn_gate_exps.weight"), try b.w("ffn_up_exps.weight"), s.x, s.ex_gate, s.ex_hidden, true);
+                if (reuse) try b.linear(shared_down, s.sh_hidden, s.sh_out, .{});
                 try b.linear(try b.w("ffn_down_exps.weight"), s.ex_hidden, s.ex_out, .{ .picks = true, .own_rows = true, .act = .weigh });
             }
             // The row family's sum is the next `streams`'s, as it adds it into the streams: a dispatch less.
@@ -1659,7 +1691,7 @@ pub const Model = struct {
             b.prefix = try std.fmt.bufPrint(&prefix, "blk.{d}.", .{layer});
             var pending = layer > 0;
             if (layer == hp.ple_layer) {
-                if (pending) try b.streams(true, null);
+                if (pending) try b.streams(true, null, false);
                 pending = false;
                 try b.ple();
             }
@@ -1674,7 +1706,7 @@ pub const Model = struct {
         } else {
             // A chunk's logits are its last row's, read out as a forward of one row. Its streams go where a block's
             // output does: none is waiting there.
-            try b.streams(true, null);
+            try b.streams(true, null, false);
             if (!hp.mtp) b.last().when = .logits;
             const from = b.steps.items.len;
             try b.kernel("last_row", &.{mac("XS", hp.hc * hp.dim)}, .{ (hp.hc * hp.dim + 63) / 64, 1, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.h), fx(1, s.y), fx(2, b.ctl) });
@@ -2022,15 +2054,50 @@ pub const Model = struct {
         if (src.ptr != dst.ptr) @memcpy(dst, src);
     }
 
-    /// Touches every page of the n-gram table and the token embedding, so that a row is a copy from memory: on its
-    /// own thread, as a table not in the file cache yet is tens of gigabytes to read.
-    fn warmTable(md: *const Model) void {
-        var touched: u64 = 0;
-        for ([_][]const u8{ md.embd.data, md.table.data }) |data| {
-            var at: usize = 0;
-            while (at < data.len) : (at += std.heap.pageSize()) touched += data[at];
+    /// CUDA has already copied these windows into device memory. Make
+    /// their read-only host pages reclaimable before reading the CPU
+    /// tables. If both sets would crowd out the OS, ask Linux to reclaim
+    /// the duplicated pages now. These are best-effort mapping hints.
+    fn retireUploads(md: *const Model) void {
+        if (@import("builtin").os.tag != .linux) return;
+        const linux = std.os.linux;
+        const ram = std.process.totalSystemMemory() catch return;
+        var bytes: u64 = md.table.data.len + md.embd.data.len;
+        for (md.windows) |w| bytes += w.end - w.start;
+        const crowded = bytes > ram - ram / 4;
+        for (md.windows) |w| {
+            const ptr = @constCast(md.file.maps[w.shard].ptr + w.start);
+            const size = w.end - w.start;
+            _ = linux.madvise(ptr, size, if (crowded) linux.MADV.PAGEOUT else linux.MADV.COLD);
+            _ = linux.madvise(ptr, size, linux.MADV.DONTNEED);
         }
-        std.mem.doNotOptimizeAway(touched);
+    }
+
+    /// The table rows are sparse reads. Warm one byte per page of both
+    /// CPU tensors, including the last page of an unaligned mapping.
+    fn warmTable(md: *const Model, parallel: bool) void {
+        const Scan = struct {
+            bytes: []const u8,
+            const span = 128 << 20;
+
+            fn touch(p: ?*anyopaque, stripe: usize) callconv(.c) void {
+                const scan: *const @This() = @ptrCast(@alignCast(p));
+                const end = @min((stripe + 1) * span, scan.bytes.len);
+                var at = stripe * span;
+                var sum: u64 = 0;
+                while (at < end) : (at += std.heap.pageSize()) sum += scan.bytes[at];
+                std.mem.doNotOptimizeAway(sum);
+            }
+        };
+        const start = os.nowNs();
+        for ([_][]const u8{ md.embd.data, md.table.data }) |data| {
+            if (data.len == 0) continue;
+            var scan = Scan{ .bytes = data };
+            const count = std.math.divCeil(usize, data.len, Scan.span) catch unreachable;
+            if (parallel) os.parallelFor(count, &scan, Scan.touch) else for (0..count) |i| Scan.touch(&scan, i);
+            std.mem.doNotOptimizeAway(data[data.len - 1]);
+        }
+        if (parallel) os.print("n-gram and embedding warmup {d} ms\n", .{(os.nowNs() - start) / 1_000_000});
     }
 
     /// The `out.len` largest logits of row `m` of the last forward, best first (the lower id on a tie), and the
