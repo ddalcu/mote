@@ -187,14 +187,15 @@ pub const Slot = struct {
         } else null else null;
         // A prefix checkpoint is optional. Keep headroom for the CUDA graph cache.
         const saved = reused orelse blk: {
-            if (@import("gpu.zig").is_cuda and md.dev.freeMemory() < md.hp.gdnState() + md.hp.histBytes() + (80 << 20)) return;
-            const gdn = md.dev.buffer(md.hp.gdnState()) catch |e| switch (e) {
-                error.OutOfMemory => return,
-                else => return e,
+            const cuda = @import("gpu.zig").is_cuda;
+            if (cuda and md.dev.freeMemory() < md.hp.gdnState() + md.hp.histBytes() + (80 << 20)) return;
+            const gdn = md.dev.buffer(md.hp.gdnState()) catch |e| {
+                if (cuda and e == error.OutOfMemory) return;
+                return e;
             };
             const hist = md.dev.buffer(md.hp.histBytes()) catch |e| {
                 gdn.deinit();
-                if (e == error.OutOfMemory) return;
+                if (cuda and e == error.OutOfMemory) return;
                 return e;
             };
             break :blk model.Recurrent{ .gdn = gdn, .hist = hist };

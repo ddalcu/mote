@@ -1,8 +1,11 @@
 #!/bin/sh
 # Single GPU, loopback only. Use the external GPU lock on shared machines.
 set -eu
-model=${1:-"$(dirname "$0")/../UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf"}
-model=$(realpath "$model")
+if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+    echo "Usage: $0 /path/to/the-first-shard.gguf" >&2
+    exit 2
+fi
+model=$(realpath -- "$1")
 cd "$(dirname "$0")"
 export LD_LIBRARY_PATH="/opt/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export MOTE_KERNELS="$PWD/kernels" MOTE_ALL_QUANTS=1 MOTE_HC_INT8=1 MOTE_GRAPHS=1
@@ -15,6 +18,7 @@ if [ "${MOTE_HEAD_SCRATCH:-0}" = 1 ]; then
     export MOTE_CACHE_SLOTS=1 MOTE_DRAFT_SLOTS=2
     set -- "$@" --no-mtp --ctx "${MOTE_CTX:-4096}"
 else
+    unset MOTE_HEAD_SCRATCH
     set -- "$@" --ctx "${MOTE_CTX:-8192}"
 fi
 exec ./mote "$@"

@@ -991,7 +991,7 @@ pub const Model = struct {
             .xg = if (metal.is_cuda) ex_out else try plan.take(.experts, r * hp.picks * hp.dim * 2),
             .gin = try plan.take(.delta, r * (2 * hp.nk + hp.nv) * hp.dk * 2),
             .gb = try plan.floats(.delta, r * 2 * hp.nv),
-            .gdn_work = try plan.take(.delta, if (metal.is_cuda and std.c.getenv("MOTE_GDN_TILE") != null)
+            .gdn_work = try plan.take(.delta, if (metal.is_cuda and hp.dk == 128 and std.c.getenv("MOTE_GDN_TILE") != null)
                 (r + 15) / 16 * hp.nv * 1152
             else
                 hp.nv * hp.dk * (2 * hp.dk + 8 * gdn_block)),
