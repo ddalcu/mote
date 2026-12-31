@@ -23,6 +23,11 @@ typedef half OT;
 typedef float OT;
 #endif
 
+#if TR >= 32 && SLICES == 4 && K % 256 == 0 && (TY == 16 || TY == 17 || TY == 18 || TY == 19 || TY == 21 || TY == 22 || TY == 29)
+#define RAW_MOE 1
+#include "cuda/moe_frag.cuh"
+#endif
+
 extern "C" __global__ void __launch_bounds__(128) moe_mma(const uint8_t *x, const uint8_t *w, OT *out
 #if PAIR
                                                           , const uint8_t *up
@@ -31,12 +36,12 @@ extern "C" __global__ void __launch_bounds__(128) moe_mma(const uint8_t *x, cons
 #endif
                                                           , const Pick *pick, const uint *order, const int *runs) {
     GG_BUILTINS
-    DP_GRID_STAGE
     const uint tid = threadIdx.x;
     const int t = blockIdx.y;
     const int *offs = runs;
     const int *tiles = runs + EXPERTS + 1;
     if (t >= tiles[EXPERTS]) return;
+    DP_GRID_STAGE
     int lo = 0, hi = EXPERTS - 1;
     while (lo < hi) {
         const int mid = (lo + hi + 1) >> 1;
@@ -58,6 +63,22 @@ extern "C" __global__ void __launch_bounds__(128) moe_mma(const uint8_t *x, cons
     }
     __syncthreads();
 
+#if RAW_MOE
+    direct_expert(src, [&](uint row) {
+#if PAIR
+        const uint8_t *we = (row < COLS ? w : up) + size_t(lo) * N * ROWB;
+#else
+        const uint8_t *we = w + size_t(lo) * N * ROWB;
+#endif
+        return we + size_t(n0 + row % COLS) * NB * BB;
+    }, out,
+#if ACT == 2 && !PAIR
+        gate,
+#else
+        nullptr,
+#endif
+        pick, order, m0, n0, live);
+#else
     const int lane = tid & 31, warp = tid >> 5, gid = lane >> 2, tg = lane & 3;
     const int wt_slot = warp % WT, wi = warp / WT;
     float acc[NJ][4];
@@ -97,4 +118,5 @@ extern "C" __global__ void __launch_bounds__(128) moe_mma(const uint8_t *x, cons
             }
         }
     }
+#endif
 }

@@ -185,10 +185,21 @@ pub const Slot = struct {
         const reused = if (!periodic and near >= 2) for (self.marks.items, 0..) |old, i| {
             if (!old.periodic) break self.marks.orderedRemove(i).state;
         } else null else null;
-        const m = Mark{ .pos = pos, .periodic = periodic, .state = reused orelse .{
-            .gdn = try md.dev.buffer(md.hp.gdnState()),
-            .hist = try md.dev.buffer(md.hp.histBytes()),
-        } };
+        // A prefix checkpoint is optional. Keep headroom for the CUDA graph cache.
+        const saved = reused orelse blk: {
+            if (@import("gpu.zig").is_cuda and md.dev.freeMemory() < md.hp.gdnState() + md.hp.histBytes() + (80 << 20)) return;
+            const gdn = md.dev.buffer(md.hp.gdnState()) catch |e| switch (e) {
+                error.OutOfMemory => return,
+                else => return e,
+            };
+            const hist = md.dev.buffer(md.hp.histBytes()) catch |e| {
+                gdn.deinit();
+                if (e == error.OutOfMemory) return;
+                return e;
+            };
+            break :blk model.Recurrent{ .gdn = gdn, .hist = hist };
+        };
+        const m = Mark{ .pos = pos, .periodic = periodic, .state = saved };
         md.copyRecurrent(m.state, state);
         try self.marks.append(gpa, m);
     }
@@ -209,6 +220,7 @@ pub const Slot = struct {
 pub const Cache = struct {
     md: *model.Model,
     slots: [4]?Slot = @splat(null),
+    count: usize = 4,
     clock: u64 = 0,
     /// Tokens between periodic marks: 8,192, more where the context would take over 16 of them.
     interval: usize,
@@ -218,12 +230,13 @@ pub const Cache = struct {
     }
 
     /// Runs the first `count` slots once, the first over a full forward: a slot's buffers, its marks' and the
-    /// weights are slow the first time the GPU takes them, which is now rather than in a request. A slot left out
-    /// takes its memory when a conversation first needs it.
+    /// weights are slow the first time the GPU takes them. The remaining
+    /// slots stay inactive for the lifetime of this model.
     pub fn warm(self: *Cache, count: usize) !void {
         const ids = try gpa.alloc(u32, @min(self.md.chunk_rows + 1, self.md.ctx));
         defer gpa.free(ids);
         for (ids, 0..) |*id, i| id.* = @intCast(1000 + 7 * i);
+        self.count = count;
         for (self.slots[0..count], 0..) |*s, i| {
             s.* = .{ .st = try model.State.init(self.md) };
             while (try s.*.?.prefill(self.md, if (i == 0) ids else ids[0..2], self.interval)) {}
@@ -238,7 +251,7 @@ pub const Cache = struct {
         var shared: [4]usize = undefined;
         var best: usize = 0;
         var oldest: usize = 0;
-        for (&self.slots, 0..) |*s, i| {
+        for (self.slots[0..self.count], 0..) |*s, i| {
             shared[i] = if (s.*) |x| std.mem.indexOfDiff(u32, x.st.ids.items, prompt) orelse prompt.len else 0;
             if (shared[i] > shared[best]) best = i;
             if ((if (s.*) |x| x.used else 0) < (if (self.slots[oldest]) |x| x.used else 0)) oldest = i;

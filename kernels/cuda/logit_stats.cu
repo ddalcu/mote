@@ -16,7 +16,18 @@ extern "C" __global__ void logit_stats(const float *logits, float2 *stats) {
     for (uint i = lane; i < n; i += 32) best = fmaxf(best, x[i]);
     best = warp_max(best);
     float total = 0;
-    for (uint i = lane; i < n; i += 32) total += __expf(x[i] - best);
+    uint first = 0xffffffffu;
+    for (uint i = lane; i < n; i += 32) {
+        total += __expf(x[i] - best);
+        if (x[i] == best) first = min(first, i);
+    }
+#ifdef TOP_ROWS
+    // The first id wins ties. Keep the regular statistics intact for
+    // sampled requests and requests that ask for log probabilities.
+#pragma unroll
+    for (int d = 16; d; d >>= 1) first = min(first, __shfl_xor_sync(FULL_MASK, first, d));
+    if (lane == 0) stats[size_t(TOP_ROWS + m) * chunks + c] = make_float2(best, __uint_as_float(c * CHUNK + first));
+#endif
     total = warp_sum(total);
     if (lane == 0) stats[size_t(m) * chunks + c] = make_float2(best, total);
 }

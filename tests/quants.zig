@@ -431,3 +431,73 @@ test "real tensors: one of each type in the pack, rows sampled through the no-co
         for ([_]usize{ 1, 8 }) |m| try checkMatvec(g, t.ty, k, n, m, shard, @intCast(t.offset + row0 * rb), ref, prng.random());
     }
 }
+
+test "CUDA packed activations give the reference dot in integer matvec and dense GEMM" {
+    if (!metal.is_cuda) return error.SkipZigTest;
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(5060);
+    const rng = prng.random();
+    const k = 512;
+    const n = 83;
+    const m = 77;
+    const x = try g.buffer(m * k * 4);
+    defer x.deinit();
+    const xq = try g.buffer(m * (k / 32) * 48);
+    defer xq.deinit();
+    const out = try g.buffer(m * n * 4);
+    defer out.deinit();
+    const ctl = try g.buffer(16);
+    defer ctl.deinit();
+    ctl.as(u32)[1] = m;
+    for (x.as(f32), 0..) |*v, j| v.* = if (j < 32) 0 else rng.float(f32) - 0.5;
+    try g.run(try g.ks.quantX(k, k, m, false), &.{ x, xq }, &.{ 0, 0 });
+    const act = try gpa.alloc(f32, m * k);
+    defer gpa.free(act);
+    for (0..m * k / 32) |sl| {
+        const rec = xq.bytes()[sl * 48 ..][0..48];
+        const d: f32 = @bitCast(std.mem.readInt(u32, rec[32..36], .little));
+        for (act[sl * 32 ..][0..32], rec[0..32]) |*v, q| v.* = d * @as(f32, @floatFromInt(@as(i8, @bitCast(q))));
+    }
+    const ref = try gpa.alloc(f32, k * n);
+    defer gpa.free(ref);
+    var covered: usize = 0;
+    inline for (quantized) |ty| {
+        if (kernels.Kernels.intMma(ty)) {
+            covered += 1;
+            const w = try g.buffer(kernels.rowBytes(ty, k) * n);
+            defer w.deinit();
+            try makeWeight(ty, rng, k, n, w.bytes(), ref);
+            for ([_]usize{ 3, m }) |count| {
+                @memset(out.bytes(), 0xff);
+                if (count == m) {
+                    var l = try g.ks.gemmInt(ty, k, n, .none, 0, 0, false, 1);
+                    l.groups[1] = (m + kernels.GEMM_INT_ROWS - 1) / kernels.GEMM_INT_ROWS;
+                    try g.run(l, &.{ xq, w, out, null, ctl }, &.{ 0, 0, 0, 0, 0 });
+                } else {
+                    const cfg = kernels.Mat{ .ty = ty, .k = k, .n = n, .m = count, .quantized = true };
+                    try std.testing.expect(kernels.Kernels.dp4a(cfg));
+                    try g.run(try g.ks.matvec(cfg), &.{ w, xq, out }, &.{ 0, 0, 0 });
+                }
+                for (0..count) |row| for (0..n) |col| {
+                    var want: f64 = 0;
+                    var scale: f64 = 0;
+                    for (act[row * k ..][0..k], ref[col * k ..][0..k]) |a, v| {
+                        const p = @as(f64, a) * v;
+                        want += p;
+                        scale += @abs(p);
+                    }
+                    const got = out.as(f32)[row * n + col];
+                    if (!(@abs(want - got) <= 1e-5 * scale + 1e-7)) {
+                        std.debug.print("{s} count={d} row={d} column={d}: GPU {d}, CPU {d}\n", .{ @tagName(ty), count, row, col, got, want });
+                        return error.TestUnexpectedResult;
+                    }
+                };
+            }
+        }
+    }
+    std.debug.print("  {d} CUDA integer types tested\n", .{covered});
+    if (std.c.getenv("MOTE_ALL_QUANTS") != null and std.c.getenv("MOTE_NO_DP4A") == null) try std.testing.expectEqual(quantized.len, covered);
+}

@@ -70,8 +70,10 @@ extern "C" __global__ void matvec(const uint8_t *w,
     GG_BUILTINS
     const uint lid = thread_index_in_simdgroup;
 #if DP4A
+#ifdef DP_GRID_T
     DP_GRID_STAGE
     __syncthreads();
+#endif
     // A row's slices go to LANES lanes: a warp takes a few rows at once where a row has fewer than 32.
     const uint sub = lid % LANES, warps = gridDim.y * simdgroups_per_threadgroup;
     const uint first = (blockIdx.y * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup) * RPW + lid / LANES;
